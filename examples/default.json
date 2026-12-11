@@ -1,0 +1,64 @@
+{
+  "config_version": 1,
+  "server": {
+    "listen_addresses": [
+      "0.0.0.0",
+      "::"
+    ],
+    "port": 47883,
+    "allowed_networks": [
+      "0.0.0.0/0",
+      "::/0"
+    ],
+    "compression": true,
+    "max_connections": 16,
+    "request_timeout_ms": 5000,
+    "max_header_bytes": 8192
+  },
+  "tls": {
+    "certificate_file": null,
+    "private_key_file": null,
+    "client_ca_file": null
+  },
+  "authentication": {
+    "mode": "none",
+    "password_file": null,
+    "username": "otter"
+  },
+  "collection": {
+    "identity": {
+      "enabled": true,
+      "interval_seconds": 3600
+    },
+    "hardware": {
+      "enabled": true,
+      "interval_seconds": 3600
+    },
+    "os": {
+      "enabled": true,
+      "interval_seconds": 3600
+    },
+    "network": {
+      "enabled": true,
+      "interval_seconds": 300
+    },
+    "software": {
+      "enabled": true,
+      "interval_seconds": 21600
+    },
+    "security": {
+      "enabled": false,
+      "interval_seconds": 3600
+    }
+  },
+  "commands": {
+    "enabled": false,
+    "max_concurrent": 1,
+    "default_timeout_ms": 3000,
+    "max_output_bytes": 65536
+  },
+  "exclude_fields": [],
+  "include_original_values": false,
+  "custom": {},
+  "overrides": {}
+}

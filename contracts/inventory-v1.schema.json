@@ -1,0 +1,682 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://otserver.org/schemas/micro-otter/inventory-v1.schema.json",
+  "$comment": "Licensed under the MIT License (see contracts/LICENSE).",
+  "title": "OTserver Micro-Otter Inventory Document (v1)",
+  "description": "Canonical read-only endpoint inventory document returned by OTserver Micro-Otter. Uses snake_case field names, UTC ISO 8601 timestamps, non-negative integer byte counts, string software versions, and omits unavailable optional fields.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "agent"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "micro-otter.inventory",
+      "description": "Fixed schema identifier for Micro-Otter inventory payloads."
+    },
+    "schema_version": {
+      "const": 1,
+      "description": "Major integer schema version."
+    },
+    "agent": {
+      "$ref": "#/$defs/agent"
+    },
+    "identity": {
+      "$ref": "#/$defs/identity"
+    },
+    "hardware": {
+      "$ref": "#/$defs/hardware"
+    },
+    "os": {
+      "$ref": "#/$defs/os"
+    },
+    "network": {
+      "$ref": "#/$defs/network"
+    },
+    "software": {
+      "$ref": "#/$defs/software"
+    },
+    "security": {
+      "$ref": "#/$defs/security"
+    },
+    "custom": {
+      "$ref": "#/$defs/custom"
+    },
+    "overrides": {
+      "$ref": "#/$defs/overrides"
+    },
+    "status": {
+      "$ref": "#/$defs/status"
+    }
+  },
+  "$defs": {
+    "non_negative_int": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "utc_datetime": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO 8601 / RFC 3339 date-time string."
+    },
+    "collector_state": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "partial",
+        "disabled",
+        "unsupported",
+        "error",
+        "stale",
+        "pending"
+      ],
+      "description": "Health and freshness state of an inventory section."
+    },
+    "agent": {
+      "type": "object",
+      "description": "Metadata identifying the Micro-Otter agent instance.",
+      "required": [
+        "version",
+        "id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Semantic version of the running Micro-Otter binary."
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Persistent installation UUIDv4 identifying this agent instance."
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "description": "Host identification, chassis, and virtualization metadata.",
+      "additionalProperties": false,
+      "properties": {
+        "hostname": {
+          "type": "string",
+          "description": "Short host name."
+        },
+        "fqdn": {
+          "type": "string",
+          "description": "Fully qualified domain name."
+        },
+        "manufacturer": {
+          "type": "string",
+          "description": "System or chassis manufacturer."
+        },
+        "model": {
+          "type": "string",
+          "description": "System product model name."
+        },
+        "serial_number": {
+          "type": "string",
+          "description": "Hardware serial number reported by firmware."
+        },
+        "smbios_uuid": {
+          "type": "string",
+          "format": "uuid",
+          "description": "SMBIOS/DMI system UUID."
+        },
+        "sku": {
+          "type": "string",
+          "description": "Stock keeping unit identifier."
+        },
+        "asset_tag": {
+          "type": "string",
+          "description": "Organization or chassis asset tag."
+        },
+        "asset_type": {
+          "type": "string",
+          "description": "Device classification (e.g., server, workstation, laptop, virtual_machine, container, embedded)."
+        },
+        "virtualized": {
+          "type": "boolean",
+          "description": "Whether the endpoint is running inside a virtual machine or container."
+        },
+        "hypervisor": {
+          "type": "string",
+          "description": "Detected hypervisor or virtualization platform (e.g., kvm, vmware, hyper-v, xen, aws, azure)."
+        }
+      }
+    },
+    "tpm": {
+      "type": "object",
+      "description": "Trusted Platform Module (TPM) presence and version details.",
+      "additionalProperties": false,
+      "properties": {
+        "present": {
+          "type": "boolean",
+          "description": "Whether a TPM device is present."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the TPM device is enabled and ready."
+        },
+        "version": {
+          "type": "string",
+          "description": "TPM specification version (e.g., \"2.0\", \"1.2\")."
+        },
+        "manufacturer": {
+          "type": "string",
+          "description": "TPM vendor or manufacturer identifier."
+        }
+      }
+    },
+    "hardware": {
+      "type": "object",
+      "description": "Physical or virtualized hardware specifications.",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "manufacturer": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "architecture": {
+              "type": "string",
+              "description": "CPU instruction set architecture (e.g., x86_64, aarch64)."
+            },
+            "cores": {
+              "$ref": "#/$defs/non_negative_int",
+              "description": "Number of physical CPU cores."
+            },
+            "threads": {
+              "$ref": "#/$defs/non_negative_int",
+              "description": "Number of logical CPU threads."
+            }
+          }
+        },
+        "memory_bytes": {
+          "$ref": "#/$defs/non_negative_int",
+          "description": "Total installed physical memory in bytes."
+        },
+        "memory_modules": {
+          "type": "array",
+          "description": "Populated physical memory modules (DIMMs).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "capacity_bytes": {
+                "$ref": "#/$defs/non_negative_int"
+              },
+              "manufacturer": {
+                "type": "string"
+              },
+              "part_number": {
+                "type": "string"
+              },
+              "serial_number": {
+                "type": "string"
+              },
+              "speed_mhz": {
+                "$ref": "#/$defs/non_negative_int"
+              },
+              "type": {
+                "type": "string",
+                "description": "Memory technology (e.g., DDR4, DDR5, LPDDR5)."
+              }
+            }
+          }
+        },
+        "motherboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "manufacturer": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "serial_number": {
+              "type": "string"
+            }
+          }
+        },
+        "bios": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "manufacturer": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "release_date": {
+              "type": "string",
+              "description": "BIOS/UEFI release date (ISO 8601 date or date-time string)."
+            }
+          }
+        },
+        "storage": {
+          "type": "array",
+          "description": "Block storage devices attached to the system.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "device": {
+                "type": "string",
+                "description": "OS device identifier (e.g., /dev/nvme0n1, \\\\.\\PHYSICALDRIVE0)."
+              },
+              "manufacturer": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "serial_number": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "description": "Drive medium or bus type (e.g., nvme, ssd, hdd, virtual)."
+              },
+              "capacity_bytes": {
+                "$ref": "#/$defs/non_negative_int"
+              }
+            }
+          }
+        },
+        "graphics": {
+          "type": "array",
+          "description": "Graphics processing units and display adapters.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "manufacturer": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "memory_bytes": {
+                "$ref": "#/$defs/non_negative_int"
+              }
+            }
+          }
+        },
+        "tpm": {
+          "$ref": "#/$defs/tpm"
+        }
+      }
+    },
+    "os": {
+      "type": "object",
+      "description": "Operating system identification, kernel, and lifecycle timestamps.",
+      "additionalProperties": false,
+      "properties": {
+        "family": {
+          "type": "string",
+          "enum": [
+            "windows",
+            "linux"
+          ],
+          "description": "Normalized operating system family."
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable operating system name."
+        },
+        "distribution": {
+          "type": "string",
+          "description": "Linux distribution identifier or Windows product line."
+        },
+        "edition": {
+          "type": "string",
+          "description": "Operating system edition (e.g., Pro, Enterprise, Server)."
+        },
+        "version": {
+          "type": "string",
+          "description": "OS version string."
+        },
+        "build": {
+          "type": "string",
+          "description": "OS build number as a string."
+        },
+        "revision": {
+          "type": "string",
+          "description": "OS update build revision (UBR) or patch level as a string."
+        },
+        "kernel_version": {
+          "type": "string",
+          "description": "Kernel release version string."
+        },
+        "architecture": {
+          "type": "string",
+          "description": "OS architecture (e.g., x86_64, aarch64)."
+        },
+        "install_date": {
+          "$ref": "#/$defs/utc_datetime"
+        },
+        "last_boot_time": {
+          "$ref": "#/$defs/utc_datetime"
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "description": "Network interfaces, routing gateways, and DNS resolvers.",
+      "additionalProperties": false,
+      "properties": {
+        "interfaces": {
+          "type": "array",
+          "description": "Network interfaces ordered deterministically.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "description": "Interface link type (e.g., ethernet, wifi, loopback, tunnel, bridge, virtual)."
+              },
+              "mac": {
+                "type": "string",
+                "description": "MAC address formatted in lowercase colon-separated hex."
+              },
+              "addresses": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "ip",
+                    "prefix"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "ip": {
+                      "type": "string",
+                      "description": "IPv4 or IPv6 address."
+                    },
+                    "prefix": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 128,
+                      "description": "CIDR prefix length."
+                    }
+                  }
+                }
+              },
+              "status": {
+                "type": "string",
+                "description": "Operational link state (e.g., up, down, unknown)."
+              },
+              "virtual": {
+                "type": "boolean",
+                "description": "Whether this interface is software-defined or virtual."
+              },
+              "speed_mbps": {
+                "$ref": "#/$defs/non_negative_int",
+                "description": "Negotiated link speed in megabits per second."
+              },
+              "vlan_id": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4095,
+                "description": "802.1Q VLAN identifier, if applicable."
+              }
+            }
+          }
+        },
+        "default_gateways": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Default gateway IP addresses."
+        },
+        "dns_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Configured DNS resolver IP addresses."
+        }
+      }
+    },
+    "software": {
+      "type": "array",
+      "description": "Installed software packages and applications, ordered deterministically.",
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Software or package display name."
+          },
+          "version": {
+            "type": "string",
+            "description": "Installed version string."
+          },
+          "vendor": {
+            "type": "string",
+            "description": "Publisher, maintainer, or vendor name."
+          },
+          "package_id": {
+            "type": "string",
+            "description": "Native package manager identifier or MSI product code."
+          },
+          "manager": {
+            "type": "string",
+            "description": "Package manager or registry source (e.g., dpkg, rpm, apk, pacman, flatpak, snap, msi, registry, appx)."
+          },
+          "architecture": {
+            "type": "string",
+            "description": "Target architecture of the package."
+          },
+          "install_date": {
+            "$ref": "#/$defs/utc_datetime"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Installation scope (e.g., system, user)."
+          },
+          "purl": {
+            "type": "string",
+            "description": "Package URL (purl) identifier, if derivable."
+          },
+          "source": {
+            "type": "string",
+            "description": "Repository, registry hive, or origin descriptor."
+          }
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "description": "Read-only host security posture summary (opt-in collector).",
+      "additionalProperties": false,
+      "properties": {
+        "secure_boot": {
+          "type": "boolean",
+          "description": "Whether UEFI Secure Boot is enabled."
+        },
+        "tpm": {
+          "$ref": "#/$defs/tpm"
+        },
+        "firewall": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string"
+            },
+            "profiles": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "disk_encryption": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string"
+            },
+            "volumes": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "security_software": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "vendor": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "up_to_date": {
+                "type": "boolean"
+              },
+              "status": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "os_updates": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "last_checked": {
+              "$ref": "#/$defs/utc_datetime"
+            },
+            "pending_count": {
+              "$ref": "#/$defs/non_negative_int"
+            },
+            "installed_count": {
+              "$ref": "#/$defs/non_negative_int"
+            }
+          }
+        }
+      }
+    },
+    "custom": {
+      "type": "object",
+      "description": "Administrator-defined custom key-value inventory attributes.",
+      "additionalProperties": true
+    },
+    "overrides": {
+      "type": "object",
+      "description": "Provenance metadata for inventory fields replaced by configured overrides, keyed by dot-path.",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "static",
+              "file",
+              "command"
+            ],
+            "description": "Source type that produced the override value."
+          },
+          "original_value": {
+            "description": "Original collected value before override, included only when include_original_values is enabled."
+          }
+        }
+      }
+    },
+    "status": {
+      "type": "object",
+      "description": "Per-section collection status map.",
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/collector_state"
+        },
+        "hardware": {
+          "$ref": "#/$defs/collector_state"
+        },
+        "os": {
+          "$ref": "#/$defs/collector_state"
+        },
+        "network": {
+          "$ref": "#/$defs/collector_state"
+        },
+        "software": {
+          "$ref": "#/$defs/collector_state"
+        },
+        "security": {
+          "$ref": "#/$defs/collector_state"
+        },
+        "custom": {
+          "$ref": "#/$defs/collector_state"
+        }
+      }
+    }
+  }
+}

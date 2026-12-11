@@ -1,0 +1,87 @@
+name: micro-otter
+arch: "${ARCH:-amd64}"
+platform: linux
+version: "${VERSION:-0.1.0}"
+section: admin
+priority: optional
+maintainer: "OTserver Maintainers <maintainers@otserver.org>"
+description: |
+  OTserver Micro-Otter standalone read-only endpoint inventory agent.
+  Collects host identity, hardware, OS, network, software, and optional
+  security posture data and exposes a deterministic JSON API over mandatory
+  post-quantum TLS 1.3 (X25519MLKEM768 + ML-DSA-65).
+vendor: "OTserver"
+homepage: "https://github.com/AssetOtServer/OTserver-micro-otter"
+license: "AGPL-3.0-only"
+
+contents:
+  - src: ../../target/release/micro-otter
+    dst: /usr/local/bin/micro-otter
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - src: ../../examples/default.json
+    dst: /etc/micro-otter/config.json
+    type: config|noreplace
+    file_info:
+      mode: 0640
+      owner: root
+      group: micro-otter
+
+  - src: ./micro-otter.service
+    dst: /usr/lib/systemd/system/micro-otter.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: ./micro-otter.sysusers
+    dst: /usr/lib/sysusers.d/micro-otter.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: ./micro-otter.tmpfiles
+    dst: /usr/lib/tmpfiles.d/micro-otter.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: ../../LICENSE
+    dst: /usr/share/licenses/micro-otter/LICENSE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - dst: /etc/micro-otter
+    type: dir
+    file_info:
+      mode: 0750
+      owner: root
+      group: micro-otter
+
+  - dst: /etc/micro-otter/secrets
+    type: dir
+    file_info:
+      mode: 0700
+      owner: micro-otter
+      group: micro-otter
+
+  - dst: /var/lib/micro-otter
+    type: dir
+    file_info:
+      mode: 0750
+      owner: micro-otter
+      group: micro-otter
+
+  - dst: /var/lib/micro-otter/tls
+    type: dir
+    file_info:
+      mode: 0700
+      owner: micro-otter
+      group: micro-otter

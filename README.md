@@ -1,0 +1,152 @@
+# OTserver Micro-Otter
+
+**OTserver Micro-Otter** is a standalone, read-only Rust endpoint inventory agent for Linux and Windows. It collects host identity, hardware, operating system, network, installed software, and optional security posture information in the background and exposes a deterministic, schema-validated JSON API over mandatory post-quantum TLS 1.3.
+
+## Key Properties
+
+- **Strictly Read-Only**: Only `GET` and `HEAD` HTTP requests are supported. Requests never trigger live collection, disk writes, or command execution; every response is served from an in-memory atomic cache snapshot.
+- **Mandatory Post-Quantum TLS 1.3**: Enforces TLS 1.3 with hybrid **X25519MLKEM768** key exchange and **ML-DSA-65** certificates. Automatically generates a self-signed ML-DSA-65 certificate when none is configured.
+- **Flexible Authentication**: Supports `mtls_pq` (mutual post-quantum TLS), `password` (HTTP Basic over PQ-TLS with constant-time verification), and `none` (evaluation mode with prominent startup warning), combined with CIDR network allow-lists.
+- **Deterministic & Cache-Friendly**: Canonical compact JSON serialization with strong SHA-256 `ETag` headers, `If-None-Match` / `304 Not Modified` support, and optional `gzip` compression.
+- **Extensible & Safe**: Supports administrator-defined `custom` attributes and schema-validated field `overrides` from `static`, `file`, or opt-in bounded `command` sources, plus `exclude_fields` redaction.
+
+## Contracts & Specifications
+
+- **Inventory Schema (v1)**: [`contracts/inventory-v1.schema.json`](contracts/inventory-v1.schema.json)
+- **Configuration Schema (v1)**: [`contracts/configuration-v1.schema.json`](contracts/configuration-v1.schema.json)
+- **Wire Protocol & API Spec**: [`contracts/protocol.md`](contracts/protocol.md)
+
+## API Endpoints
+
+Default listener: `https://<host>:47883`
+
+| Endpoint | Description |
+|---|---|
+| `GET /` | Agent version, persistent UUID, and endpoint index |
+| `GET /api/v1/all` | Full inventory document (supports `?include=identity,hardware,os,network,software,security,custom,overrides,status`) |
+| `GET /api/v1/identity` | Hostname, FQDN, manufacturer, model, serial, SMBIOS UUID, asset tag, virtualization |
+| `GET /api/v1/hardware` | CPU, memory, DIMMs, motherboard, BIOS, storage, graphics, TPM |
+| `GET /api/v1/os` | OS family, distribution, edition, version, build, kernel, install & boot times |
+| `GET /api/v1/network` | Interfaces, MACs, IPv4/IPv6 addresses, gateways, DNS servers |
+| `GET /api/v1/software` | Installed packages and applications (Linux package managers & Windows registry/MSI/AppX) |
+| `GET /api/v1/security` | Secure Boot, TPM, firewall, disk encryption, security software, OS updates (opt-in) |
+| `GET /api/v1/custom` | Administrator-defined custom attributes |
+| `GET /api/v1/status` | Per-collector health, timestamps, durations, and sanitized error states |
+
+## Example Configurations
+
+Ready-to-use configuration examples are provided in [`examples/`](examples/):
+
+- [`examples/default.json`](examples/default.json) — Default settings (`authentication.mode: "none"`, self-signed ML-DSA-65 cert)
+- [`examples/password.json`](examples/password.json) — HTTP Basic auth over PQ-TLS with CIDR restrictions
+- [`examples/mtls-pq.json`](examples/mtls-pq.json) — Mutual post-quantum TLS (`mtls_pq`) with ML-DSA-65 certificates
+- [`examples/custom-linux.json`](examples/custom-linux.json) — Linux custom attributes and overrides (`static`, `file`, `command`)
+- [`examples/custom-windows.json`](examples/custom-windows.json) — Windows custom attributes, PowerShell command source, and `exclude_fields`
+
+## Building & Running
+
+### Prebuilt Release Binaries
+
+Tagged releases (`vX.Y.Z`) automatically publish standalone release archives and `SHA256SUMS.txt` on GitHub Releases:
+
+| Archive | Target | Runtime Compatibility |
+|---|---|---|
+| `micro-otter-<tag>-windows-x86_64.zip` | `x86_64-pc-windows-msvc` (`+crt-static`) | Windows 10/11, Server & IoT LTSC — no VC++ Redistributable required |
+| `micro-otter-<tag>-linux-x86_64.tar.gz` | `x86_64-unknown-linux-musl` | Fully static ELF binary — no `glibc` dependency |
+| `micro-otter-<tag>-linux-arm64.tar.gz` | `aarch64-unknown-linux-musl` | Fully static ELF binary — no `glibc` dependency |
+| `micro-otter-<tag>-linux-armv7.tar.gz` | `armv7-unknown-linux-musleabihf` | Fully static ELF binary (hard-float ARMv7) — no `glibc` dependency |
+
+Verify downloads before deploying:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+### Building from Source
+
+OTserver Micro-Otter runs cleanly **without root or Administrator privileges** by default (listening on unprivileged port `47883` and storing config/state in user directories):
+
+```bash
+cargo build --release
+
+# Initialize user config, persistent UUID, and self-signed ML-DSA-65 cert (no root needed)
+./target/release/micro-otter init
+
+# Run the read-only HTTPS inventory server
+./target/release/micro-otter serve
+
+# Or initialize system-wide global configuration (requires sudo / Administrator)
+sudo ./target/release/micro-otter init --global
+```
+
+### Configuration & Data Directory Resolution
+
+When `--config` is not explicitly provided, Micro-Otter resolves paths in **user-first, global-fallback** order:
+
+1. **User config** (if it exists)
+2. **Global config** (if it exists)
+3. **User config** (default on first run so `serve`, `collect`, `export`, and `doctor` work without root)
+
+| Platform | Scope | Config File | Persistent Data Directory (UUID & TLS) |
+|---|---|---|---|
+| **Linux** | User (default) | `$XDG_CONFIG_HOME/micro-otter/config.json` (fallback: `$HOME/.config/micro-otter/config.json`) | `$XDG_DATA_HOME/micro-otter` (fallback: `$HOME/.local/share/micro-otter`) |
+| **Linux** | Global (`init --global`) | `/etc/micro-otter/config.json` | `/var/lib/micro-otter` |
+| **Windows** | User (default) | `%APPDATA%\Micro-Otter\config.json` (fallback: `%USERPROFILE%\.config\micro-otter\config.json`) | `%LOCALAPPDATA%\Micro-Otter` (fallback: `%USERPROFILE%\.local\share\micro-otter`) |
+| **Windows** | Global (`init --global`) | `C:\ProgramData\Micro-Otter\config.json` | `C:\ProgramData\Micro-Otter` |
+
+When `--data-dir` is omitted, the data directory is paired with the resolved config scope (user config -> user data dir, global config -> global data dir, with automatic fallback to user data dir if a non-root process cannot write to the global data directory). Pass `--config <path>` and/or `--data-dir <path>` to override either location explicitly (`init --global` cannot be combined with `--config`).
+
+## Using as a Rust Library (Otter Integration)
+
+OTserver Otter and other Rust applications can import `micro-otter` as a pure library crate without CLI dependencies (`clap`, `tracing-subscriber`):
+
+```toml
+[dependencies]
+micro-otter = { path = "../OTserver-micro-otter", default-features = false }
+```
+
+### Polling an Endpoint Over Mandatory PQ-TLS 1.3
+
+```rust,no_run
+use micro_otter::{
+    ClientAuth, ClientTrustPolicy, FetchOutcome, InventorySection,
+    MicroOtterClient, MicroOtterClientConfig,
+};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let cfg = MicroOtterClientConfig::new(
+    "192.168.10.25",
+    47883,
+    ClientTrustPolicy::PinnedFingerprint {
+        sha256_hex: "aa:bb:cc:...".into(),
+    },
+    ClientAuth::Password {
+        username: "otter".into(),
+        password: "super-secret-password".into(),
+    },
+);
+
+let client = MicroOtterClient::new(cfg)?;
+let root = client.fetch_root().await?;
+println!("Agent {} (v{})", root.agent.id, root.agent.version);
+
+match client.fetch_all(Some(&[InventorySection::Identity, InventorySection::Os]), None).await? {
+    FetchOutcome::Modified { data, etag } => {
+        println!("Fetched inventory (ETag: {etag:?}), host={:?}", data.identity);
+    }
+    FetchOutcome::NotModified { .. } => {}
+}
+# Ok(())
+# }
+```
+
+You can also embed the full agent lifecycle or offline collection directly via `micro_otter::app` (`init_installation`, `collect_inventory_once`, `validate_config_file`, `run_doctor`, `start_agent`).
+
+## Security
+
+See [`SECURITY.md`](SECURITY.md) for the security model, post-quantum TLS requirements, hardening recommendations, and vulnerability disclosure process.
+
+## License
+
+- **Micro-Otter Agent Implementation**: Licensed under the **GNU Affero General Public License v3.0 (AGPLv3)** (`AGPL-3.0-only`) or a commercial license for proprietary use without AGPLv3 copyleft obligations. For commercial licensing, enterprise features, or managed hosting, visit otserver.org/enterprise. See [`LICENSE`](LICENSE).
+- **Protocol & Specifications (`contracts/`)**: The wire protocol specification and all JSON schemas and specifications under [`contracts/`](contracts/) are licensed under the **MIT License** (`MIT`). See [`contracts/LICENSE`](contracts/LICENSE).

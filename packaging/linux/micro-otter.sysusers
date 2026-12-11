@@ -1,0 +1,2 @@
+# systemd-sysusers configuration for OTserver Micro-Otter
+u micro-otter - "OTserver Micro-Otter inventory agent" /var/lib/micro-otter /usr/sbin/nologin

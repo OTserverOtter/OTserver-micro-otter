@@ -1,0 +1,464 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://otserver.org/schemas/micro-otter/configuration-v1.schema.json",
+  "$comment": "Licensed under the MIT License (see contracts/LICENSE).",
+  "title": "OTserver Micro-Otter Configuration (v1)",
+  "description": "Configuration schema for OTserver Micro-Otter endpoint inventory agent.",
+  "type": "object",
+  "required": [
+    "config_version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "config_version": {
+      "const": 1,
+      "description": "Configuration schema major version."
+    },
+    "server": {
+      "type": "object",
+      "description": "HTTPS listener, network allow-list, and HTTP protocol limits.",
+      "additionalProperties": false,
+      "default": {},
+      "properties": {
+        "listen_addresses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "default": [
+            "0.0.0.0",
+            "::"
+          ],
+          "description": "IP addresses to bind the HTTPS listener to."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 47883,
+          "description": "TCP port for the HTTPS listener."
+        },
+        "allowed_networks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+          },
+          "default": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "description": "CIDR network blocks permitted to connect to the agent."
+        },
+        "compression": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable gzip response compression when requested via Accept-Encoding."
+        },
+        "max_connections": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 16,
+          "description": "Maximum concurrent TCP/TLS client connections."
+        },
+        "request_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "default": 5000,
+          "description": "Per-request read/write timeout in milliseconds."
+        },
+        "max_header_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "default": 8192,
+          "description": "Maximum allowed HTTP request header block size in bytes."
+        }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "description": "Post-quantum TLS 1.3 certificate and trust configuration.",
+      "additionalProperties": false,
+      "default": {},
+      "properties": {
+        "certificate_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Path to PEM-encoded ML-DSA-65 server certificate chain. If null, a self-signed ML-DSA-65 certificate is generated automatically."
+        },
+        "private_key_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Path to PEM-encoded ML-DSA-65 private key matching certificate_file."
+        },
+        "client_ca_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Path to PEM-encoded ML-DSA-65 client CA bundle. Required when authentication.mode is \"mtls_pq\"."
+        }
+      }
+    },
+    "authentication": {
+      "type": "object",
+      "description": "Client authentication policy.",
+      "additionalProperties": false,
+      "default": {},
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "none",
+            "password",
+            "mtls_pq"
+          ],
+          "default": "none",
+          "description": "Authentication mode: \"none\" (no client auth; logs prominent security warning), \"password\" (HTTP Basic over PQ-TLS), or \"mtls_pq\" (mutual post-quantum TLS client certificates)."
+        },
+        "password_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Path to a file containing the password secret. Required when mode is \"password\"."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "default": "otter",
+          "description": "Expected HTTP Basic username when mode is \"password\"."
+        }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "description": "Per-collector enablement and refresh intervals.",
+      "additionalProperties": false,
+      "default": {},
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/collector_config",
+          "default": {
+            "enabled": true,
+            "interval_seconds": 3600
+          }
+        },
+        "hardware": {
+          "$ref": "#/$defs/collector_config",
+          "default": {
+            "enabled": true,
+            "interval_seconds": 3600
+          }
+        },
+        "os": {
+          "$ref": "#/$defs/collector_config",
+          "default": {
+            "enabled": true,
+            "interval_seconds": 3600
+          }
+        },
+        "network": {
+          "$ref": "#/$defs/collector_config",
+          "default": {
+            "enabled": true,
+            "interval_seconds": 300
+          }
+        },
+        "software": {
+          "$ref": "#/$defs/collector_config",
+          "default": {
+            "enabled": true,
+            "interval_seconds": 21600
+          }
+        },
+        "security": {
+          "$ref": "#/$defs/collector_config",
+          "default": {
+            "enabled": false,
+            "interval_seconds": 3600
+          }
+        }
+      }
+    },
+    "commands": {
+      "type": "object",
+      "description": "Global execution policy and resource bounds for command-based custom and override sources.",
+      "additionalProperties": false,
+      "default": {},
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Master switch allowing command sources to execute. Disabled by default."
+        },
+        "max_concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Maximum number of command sources allowed to run concurrently."
+        },
+        "default_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "default": 3000,
+          "description": "Default command execution timeout in milliseconds."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 65536,
+          "description": "Default maximum stdout bytes captured from a command."
+        }
+      }
+    },
+    "exclude_fields": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$"
+      },
+      "default": [],
+      "description": "Dot-separated paths to strip from the assembled inventory response."
+    },
+    "include_original_values": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, includes the pre-override collected value as original_value inside the overrides provenance map."
+    },
+    "custom": {
+      "type": "object",
+      "default": {},
+      "description": "Map of custom attribute keys to SourceConfig definitions.",
+      "additionalProperties": {
+        "$ref": "#/$defs/source_config"
+      }
+    },
+    "overrides": {
+      "type": "object",
+      "default": {},
+      "description": "Map of dot-separated inventory field paths to SourceConfig definitions. Protected paths (schema, schema_version, agent, status, overrides, authentication) cannot be overridden.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/source_config"
+      }
+    }
+  },
+  "$defs": {
+    "collector_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether this collector runs."
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "Refresh interval in seconds."
+        }
+      }
+    },
+    "output_type": {
+      "type": "string",
+      "enum": [
+        "string",
+        "integer",
+        "number",
+        "boolean",
+        "object",
+        "array",
+        "null"
+      ],
+      "description": "Target JSON type to parse and validate source output into."
+    },
+    "static_source": {
+      "type": "object",
+      "required": [
+        "type",
+        "value"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "static"
+        },
+        "value": {
+          "description": "Any literal JSON value."
+        }
+      }
+    },
+    "file_source": {
+      "type": "object",
+      "required": [
+        "type",
+        "path",
+        "output_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "file"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute path to the file to read."
+        },
+        "output_type": {
+          "$ref": "#/$defs/output_type"
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "How often to re-read the file, in seconds."
+        },
+        "max_stale_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum age in seconds to retain the last valid value on read/parse failure."
+        }
+      }
+    },
+    "command_source": {
+      "type": "object",
+      "required": [
+        "type",
+        "output_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "command"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "linux",
+            "windows"
+          ],
+          "description": "Optional OS restriction; source is skipped on non-matching platforms."
+        },
+        "executable": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Direct executable path or binary name (mutually exclusive with shell/command)."
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Argument vector passed directly to executable without shell interpolation."
+        },
+        "shell": {
+          "type": "string",
+          "enum": [
+            "powershell",
+            "pwsh",
+            "cmd",
+            "bash",
+            "zsh",
+            "sh"
+          ],
+          "description": "Non-interactive shell runner (requires command; mutually exclusive with executable/arguments)."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Command string passed to the configured shell."
+        },
+        "output_type": {
+          "$ref": "#/$defs/output_type"
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "How often to re-run the command, in seconds."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "description": "Per-source execution timeout in milliseconds."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-source maximum stdout byte limit."
+        },
+        "max_stale_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum age in seconds to retain the last valid value on command failure."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "executable"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "shell"
+                ]
+              },
+              {
+                "required": [
+                  "command"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "shell",
+            "command"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "executable"
+                ]
+              },
+              {
+                "required": [
+                  "arguments"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "source_config": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/static_source"
+        },
+        {
+          "$ref": "#/$defs/file_source"
+        },
+        {
+          "$ref": "#/$defs/command_source"
+        }
+      ]
+    }
+  }
+}

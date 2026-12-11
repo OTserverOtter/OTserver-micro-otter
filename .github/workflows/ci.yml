@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-format-security-and-contracts:
+    name: Format, Static Guards & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Static security & contract guard
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          errors = []
+
+          # 1. Verify #![forbid(unsafe_code)] in src/lib.rs and src/main.rs
+          for rel in ("src/lib.rs", "src/main.rs"):
+              text = pathlib.Path(rel).read_text(encoding="utf-8")
+              if not any(line.strip() == "#![forbid(unsafe_code)]" for line in text.splitlines()):
+                  errors.append(f"{rel}: missing #![forbid(unsafe_code)]")
+
+          # 2. Verify tls12 is NOT enabled in [dependencies] (or target dependencies) of Cargo.toml
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          dep_tables = [("dependencies", cargo.get("dependencies", {}))]
+          for target_cfg, tbl in cargo.get("target", {}).items():
+              if isinstance(tbl, dict) and "dependencies" in tbl:
+                  dep_tables.append((f"target.{target_cfg}.dependencies", tbl["dependencies"]))
+          for section, deps in dep_tables:
+              for name, spec in deps.items():
+                  if isinstance(spec, dict):
+                      features = spec.get("features", [])
+                      if "tls12" in features:
+                          errors.append(f"Cargo.toml [{section}].{name}: forbidden 'tls12' feature enabled")
+
+          # 3. Verify Win32_Product is never invoked in executable Rust code in src/
+          token_re = re.compile(
+              r'r#*"[\s\S]*?"#*|"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/'
+          )
+          for rs_file in sorted(pathlib.Path("src").rglob("*.rs")):
+              src = rs_file.read_text(encoding="utf-8")
+              code_only = token_re.sub(
+                  lambda m: "" if m.group(0).startswith(("//", "/*")) else m.group(0),
+                  src,
+              )
+              if "Win32_Product" in code_only:
+                  errors.append(f"{rs_file}: forbidden executable reference to Win32_Product")
+
+          # 4. Verify all JSON schemas in contracts/ and examples in examples/ are valid JSON
+          for directory in ("contracts", "examples"):
+              json_files = sorted(pathlib.Path(directory).glob("*.json"))
+              if not json_files:
+                  errors.append(f"{directory}/: expected at least one .json file")
+              for jf in json_files:
+                  try:
+                      json.loads(jf.read_text(encoding="utf-8"))
+                  except json.JSONDecodeError as exc:
+                      errors.append(f"{jf}: invalid JSON ({exc})")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          print("All static security and contract guards passed.")
+          PY
+
+      - name: Run cargo audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  build-and-test:
+    name: Clippy & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (unit, security, compatibility & CLI)
+        run: cargo test --all-targets
+
+  release-size-guard:
+    name: Release Binary Size Guard (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --bin micro-otter
+
+      - name: Enforce 15 MB release binary size ceiling
+        run: |
+          BIN="target/release/micro-otter"
+          MAX_BYTES=15728640
+          SIZE=$(stat -c%s "$BIN")
+          echo "Release binary size: ${SIZE} bytes (limit: ${MAX_BYTES} bytes)"
+          if [ "$SIZE" -gt "$MAX_BYTES" ]; then
+            echo "::error::Release binary ${BIN} is ${SIZE} bytes, exceeding 15 MB (${MAX_BYTES} bytes) ceiling."
+            exit 1
+          fi

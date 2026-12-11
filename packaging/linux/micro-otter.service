@@ -1,0 +1,48 @@
+[Unit]
+Description=OTserver Micro-Otter Read-Only Endpoint Inventory Agent
+Documentation=https://github.com/AssetOtServer/OTserver-micro-otter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=micro-otter
+Group=micro-otter
+ExecStart=/usr/local/bin/micro-otter serve --config /etc/micro-otter/config.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=micro-otter
+
+# Filesystem & Privilege Hardening (compatible with read-only inventory collectors)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/micro-otter
+ReadOnlyPaths=/etc/micro-otter
+UMask=0077
+
+# Kernel & Capability Hardening
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

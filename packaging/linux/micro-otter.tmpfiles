@@ -1,0 +1,5 @@
+# systemd-tmpfiles configuration for OTserver Micro-Otter
+d /etc/micro-otter 0750 root micro-otter -
+d /etc/micro-otter/secrets 0700 micro-otter micro-otter -
+d /var/lib/micro-otter 0750 micro-otter micro-otter -
+d /var/lib/micro-otter/tls 0700 micro-otter micro-otter -

@@ -1,0 +1,406 @@
+//! End-to-end CLI integration tests for the `micro-otter` binary.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::tempdir;
+
+fn micro_otter_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_micro-otter"))
+}
+
+#[test]
+fn cli_version_prints_profile_and_api_version() {
+    let out = micro_otter_bin().arg("version").output().unwrap();
+    assert!(out.status.success(), "version failed: {:?}", out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("OTserver Micro-Otter"));
+    assert!(stdout.contains("X25519MLKEM768"));
+    assert!(stdout.contains("ML-DSA-65"));
+    assert!(stdout.contains("API Version:"));
+}
+
+#[test]
+fn cli_init_validate_doctor_and_certificate_lifecycle() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+
+    // 1. init creates config, persistent UUID, and self-signed ML-DSA-65 cert
+    let init_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(cfg_path.is_file());
+    assert!(data_dir.join("agent-id").is_file());
+    assert!(data_dir.join("tls").join("server.crt.pem").is_file());
+    assert!(data_dir.join("tls").join("server.key.pem").is_file());
+
+    let agent_id_1 = fs::read_to_string(data_dir.join("agent-id")).unwrap();
+
+    // 2. validate-config passes on initialized config
+    let val_out = micro_otter_bin()
+        .args(["--config", cfg_path.to_str().unwrap(), "validate-config"])
+        .output()
+        .unwrap();
+    assert!(
+        val_out.status.success(),
+        "validate-config failed: {}",
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+
+    // 3. certificate info & fingerprint
+    let info_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "certificate",
+            "info",
+        ])
+        .output()
+        .unwrap();
+    assert!(info_out.status.success());
+    let info_stdout = String::from_utf8_lossy(&info_out.stdout);
+    assert!(info_stdout.contains("2.16.840.1.101.3.4.3.18"));
+    assert!(info_stdout.contains("SHA-256:"));
+
+    let fp1_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "certificate",
+            "fingerprint",
+        ])
+        .output()
+        .unwrap();
+    assert!(fp1_out.status.success());
+    let fp1 = String::from_utf8_lossy(&fp1_out.stdout).trim().to_string();
+    assert_eq!(fp1.split(':').count(), 32);
+
+    // 4. certificate regenerate produces a new fingerprint + prominent warning
+    let regen_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "certificate",
+            "regenerate",
+        ])
+        .output()
+        .unwrap();
+    assert!(regen_out.status.success());
+    let regen_stderr = String::from_utf8_lossy(&regen_out.stderr);
+    assert!(
+        regen_stderr.contains("WARNING"),
+        "expected trust/pinning warning on stderr, got: {regen_stderr}"
+    );
+
+    let fp2_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "certificate",
+            "fingerprint",
+        ])
+        .output()
+        .unwrap();
+    assert!(fp2_out.status.success());
+    let fp2 = String::from_utf8_lossy(&fp2_out.stdout).trim().to_string();
+    assert_ne!(
+        fp1, fp2,
+        "regenerated certificate must have new fingerprint"
+    );
+
+    // 5. Re-running init preserves agent-id
+    let init2_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+        ])
+        .output()
+        .unwrap();
+    assert!(init2_out.status.success());
+    let agent_id_2 = fs::read_to_string(data_dir.join("agent-id")).unwrap();
+    assert_eq!(agent_id_1, agent_id_2);
+
+    // 6. doctor succeeds on healthy workspace
+    let doc_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "doctor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains("[OK]   Config:"));
+    assert!(doc_stdout.contains("[OK]   TLS Cert:"));
+}
+
+#[test]
+fn cli_generate_password_stdout_and_file_permissions() {
+    // Stdout mode
+    let out = micro_otter_bin().arg("generate-password").output().unwrap();
+    assert!(out.status.success());
+    let pw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // 32 random bytes base64url-encoded without padding = 43 characters (>= 256 bits)
+    assert_eq!(pw.len(), 43);
+
+    // File output mode
+    let dir = tempdir().unwrap();
+    let pw_path = dir.path().join("secrets").join("password");
+    let out_file = micro_otter_bin()
+        .args(["generate-password", "--output", pw_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_file.status.success());
+    let file_pw = fs::read_to_string(&pw_path).unwrap().trim().to_string();
+    assert_eq!(file_pw.len(), 43);
+    assert_ne!(pw, file_pw);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&pw_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "password file must have 0600 permissions");
+    }
+}
+
+#[test]
+fn cli_validate_config_and_doctor_fail_closed_on_invalid_config() {
+    let dir = tempdir().unwrap();
+    let bad_cfg = dir.path().join("bad.json");
+    fs::write(
+        &bad_cfg,
+        r#"{"config_version": 1, "authentication": {"mode": "password"}}"#,
+    )
+    .unwrap();
+
+    let val_out = micro_otter_bin()
+        .args(["--config", bad_cfg.to_str().unwrap(), "validate-config"])
+        .output()
+        .unwrap();
+    assert!(
+        !val_out.status.success(),
+        "validate-config must fail closed when password_file is missing"
+    );
+
+    let doc_out = micro_otter_bin()
+        .args([
+            "--config",
+            bad_cfg.to_str().unwrap(),
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "doctor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !doc_out.status.success(),
+        "doctor must fail closed on invalid config"
+    );
+}
+
+#[test]
+fn cli_collect_and_export_produce_schema_valid_inventory() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+    let export_path = dir.path().join("out").join("inventory.json");
+
+    // Disable software collector to keep CLI smoke test fast while testing live collection
+    fs::write(
+        &cfg_path,
+        r#"{
+            "config_version": 1,
+            "collection": {
+                "software": { "enabled": false, "interval_seconds": 21600 }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("contracts")
+        .join("inventory-v1.schema.json");
+    let schema_val: Value =
+        serde_json::from_str(&fs::read_to_string(&schema_path).unwrap()).unwrap();
+    let validator = jsonschema::validator_for(&schema_val).unwrap();
+
+    // collect -> stdout
+    let collect_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "collect",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        collect_out.status.success(),
+        "collect failed: {}",
+        String::from_utf8_lossy(&collect_out.stderr)
+    );
+    let collected_val: Value = serde_json::from_slice(&collect_out.stdout).unwrap();
+    assert!(
+        validator.validate(&collected_val).is_ok(),
+        "collected inventory failed v1 schema validation"
+    );
+    assert_eq!(collected_val["schema"], "micro-otter.inventory");
+    assert_eq!(collected_val["schema_version"], 1);
+
+    // export -> offline file
+    let export_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "export",
+            "--output",
+            export_path.to_str().unwrap(),
+            "--pretty",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        export_out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let exported_val: Value =
+        serde_json::from_str(&fs::read_to_string(&export_path).unwrap()).unwrap();
+    assert!(
+        validator.validate(&exported_val).is_ok(),
+        "exported inventory failed v1 schema validation"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn cli_nonroot_default_xdg_paths_work_without_flags() {
+    let dir = tempdir().unwrap();
+    let xdg_cfg = dir.path().join("xdg-config");
+    let xdg_data = dir.path().join("xdg-data");
+
+    let run_with_xdg = |args: &[&str]| {
+        micro_otter_bin()
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. init with zero --config / --data-dir flags creates user config & data
+    let init_out = run_with_xdg(&["init"]);
+    assert!(
+        init_out.status.success(),
+        "non-root init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let expected_cfg = xdg_cfg.join("micro-otter").join("config.json");
+    let expected_data = xdg_data.join("micro-otter");
+    assert!(expected_cfg.is_file(), "user config should be created");
+    assert!(
+        expected_data.join("agent-id").is_file(),
+        "user agent-id should be created"
+    );
+    assert!(
+        expected_data.join("tls").join("server.crt.pem").is_file(),
+        "user TLS cert should be created"
+    );
+
+    // 2. validate-config works with zero flags
+    let val_out = run_with_xdg(&["validate-config"]);
+    assert!(
+        val_out.status.success(),
+        "non-root validate-config failed: {}",
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+
+    // 3. doctor works with zero flags
+    let doc_out = run_with_xdg(&["doctor"]);
+    assert!(
+        doc_out.status.success(),
+        "non-root doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains("[OK]   Config:"));
+    assert!(doc_stdout.contains("[OK]   TLS Cert:"));
+
+    // 4. certificate info works with zero flags
+    let cert_out = run_with_xdg(&["certificate", "info"]);
+    assert!(
+        cert_out.status.success(),
+        "non-root certificate info failed: {}",
+        String::from_utf8_lossy(&cert_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cert_out.stdout).contains("2.16.840.1.101.3.4.3.18"));
+
+    // 5. Disable software collector in the user config to keep collect fast, then run collect with zero flags
+    fs::write(
+        &expected_cfg,
+        r#"{
+            "config_version": 1,
+            "collection": {
+                "software": { "enabled": false, "interval_seconds": 21600 }
+            }
+        }"#,
+    )
+    .unwrap();
+    let collect_out = run_with_xdg(&["collect"]);
+    assert!(
+        collect_out.status.success(),
+        "non-root collect failed: {}",
+        String::from_utf8_lossy(&collect_out.stderr)
+    );
+    let collected: Value = serde_json::from_slice(&collect_out.stdout).unwrap();
+    assert_eq!(collected["schema"], "micro-otter.inventory");
+    assert_eq!(collected["schema_version"], 1);
+
+    // 6. init --global conflicts with explicit --config
+    let conflict_out = run_with_xdg(&[
+        "--config",
+        expected_cfg.to_str().unwrap(),
+        "init",
+        "--global",
+    ]);
+    assert!(
+        !conflict_out.status.success(),
+        "init --global combined with --config must be rejected"
+    );
+}

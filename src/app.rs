@@ -1,0 +1,800 @@
+//! Reusable high-level application and agent lifecycle API for OTserver Micro-Otter.
+//!
+//! All non-CLI business logic lives here so Rust consumers (such as OTserver Otter or
+//! embedded agents) can initialize state, validate configurations, run one-shot offline
+//! collection, inspect certificates, run diagnostics, or embed a full running PQ-TLS
+//! inventory agent without invoking the CLI binary.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use thiserror::Error;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::cache::InventoryCache;
+use crate::collectors::build_collectors;
+use crate::config::{
+    Config, ConfigError, PathScope, ResolvedPaths, load_or_create_agent_id, user_data_dir,
+};
+use crate::inventory::{AgentInfo, InventoryDocument, InventorySection};
+use crate::overrides::{OverrideEngine, OverrideError};
+use crate::scheduler::{InventoryScheduler, SchedulerConfig, SchedulerHandle};
+use crate::server::certificates::{
+    CertificateError, CertificateInfo, EXPIRY_WARNING_DAYS, LoadedCertificateMaterial,
+    default_tls_paths, load_and_validate_pem, load_or_generate_server_cert, regenerate_certificate,
+};
+use crate::server::tls::{TlsError, build_server_tls_config};
+use crate::server::{HttpsServer, ServerError, ServerHandle};
+use crate::sources::SourceEvaluator;
+
+/// Embedded JSON Schema for `configuration-v1.schema.json`.
+pub const CONFIG_SCHEMA_JSON: &str = include_str!("../contracts/configuration-v1.schema.json");
+
+/// Default per-collector timeout used for one-shot offline collection.
+const ONE_SHOT_COLLECTOR_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Errors returned by high-level [`crate::app`] operations.
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
+
+    #[error("certificate error: {0}")]
+    Certificate(#[from] CertificateError),
+
+    #[error("TLS error: {0}")]
+    Tls(#[from] TlsError),
+
+    #[error("server error: {0}")]
+    Server(#[from] ServerError),
+
+    #[error("override engine error: {0}")]
+    Override(#[from] OverrideError),
+
+    #[error("configuration schema validation failed: {0}")]
+    SchemaValidation(String),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("I/O error on '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("{0}")]
+    InvalidState(String),
+}
+
+impl AppError {
+    /// Returns `true` if the underlying cause is an OS `PermissionDenied` error.
+    pub fn is_permission_denied(&self) -> bool {
+        match self {
+            AppError::Config(ConfigError::Io { source, .. })
+            | AppError::Certificate(CertificateError::Io { source, .. })
+            | AppError::Io { source, .. } => source.kind() == io::ErrorKind::PermissionDenied,
+            AppError::Server(ServerError::Bind { source, .. }) => {
+                source.kind() == io::ErrorKind::PermissionDenied
+            }
+            AppError::Server(ServerError::Certificate(CertificateError::Io { source, .. })) => {
+                source.kind() == io::ErrorKind::PermissionDenied
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Returns the canonical path to the persistent agent UUID file under `data_dir`.
+pub fn agent_id_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("agent-id")
+}
+
+/// Result of [`init_installation`].
+#[derive(Debug, Clone)]
+pub struct InitResult {
+    pub config_path: PathBuf,
+    pub config_existed: bool,
+    pub data_dir: PathBuf,
+    pub agent_id: Uuid,
+    pub certificate: CertificateInfo,
+}
+
+/// Loads an existing JSON configuration file or initializes a default one when
+/// `create_if_missing` is `true`. Returns `(config, existed)`.
+pub fn load_or_init_config(
+    config_path: &Path,
+    create_if_missing: bool,
+) -> Result<(Config, bool), AppError> {
+    if config_path.exists() {
+        let cfg = Config::from_file(config_path)?;
+        return Ok((cfg, true));
+    }
+
+    let default_cfg = Config::default();
+    if create_if_missing {
+        if let Some(parent) = config_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| AppError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let serialized = serde_json::to_string_pretty(&default_cfg)?;
+        fs::write(config_path, format!("{serialized}\n")).map_err(|source| AppError::Io {
+            path: config_path.to_path_buf(),
+            source,
+        })?;
+    }
+
+    Ok((default_cfg, false))
+}
+
+/// Initializes default configuration (if absent), persistent agent UUID, and managed
+/// self-signed ML-DSA-65 TLS certificate.
+pub fn init_installation(paths: &ResolvedPaths) -> Result<InitResult, AppError> {
+    let config_path = &paths.config_path;
+    let data_dir = &paths.data_dir;
+
+    let (config, config_existed) = load_or_init_config(config_path, true)?;
+    let agent_id = load_or_create_agent_id(&agent_id_path(data_dir))?;
+    let cert_material =
+        load_or_generate_server_cert(&config.tls, data_dir, &config.server.listen_addresses)?;
+
+    Ok(InitResult {
+        config_path: config_path.clone(),
+        config_existed,
+        data_dir: data_dir.clone(),
+        agent_id,
+        certificate: cert_material.info,
+    })
+}
+
+/// Runs a single bounded offline inventory collection pass using an explicit [`Config`] and
+/// agent UUID, returning the canonical, override-applied [`InventoryDocument`].
+pub async fn collect_inventory_with_config(
+    config: Arc<Config>,
+    agent_id: Uuid,
+) -> Result<InventoryDocument, AppError> {
+    config.validate()?;
+
+    let agent_info = AgentInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        id: agent_id,
+    };
+
+    let evaluator = SourceEvaluator::new(config.commands.clone());
+    let override_engine = Arc::new(OverrideEngine::new(evaluator)?);
+    let cache = Arc::new(InventoryCache::new(
+        agent_info,
+        Arc::clone(&config),
+        override_engine,
+    ));
+
+    let collectors = build_collectors(&config);
+    for collector in collectors {
+        let section = collector.section();
+        let attempt_time = Utc::now();
+        let start = Instant::now();
+        let res = tokio::time::timeout(ONE_SHOT_COLLECTOR_TIMEOUT, collector.collect()).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        match res {
+            Ok(Ok(output)) => {
+                cache
+                    .record_collector_success(section, output, attempt_time, duration_ms)
+                    .await;
+            }
+            Ok(Err(err)) => {
+                cache
+                    .record_collector_failure(section, &err.sanitized(), attempt_time, duration_ms)
+                    .await;
+            }
+            Err(_) => {
+                cache
+                    .record_collector_failure(
+                        section,
+                        "collector timed out",
+                        attempt_time,
+                        duration_ms,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    cache.refresh_overrides().await;
+    let snapshot = cache.snapshot().await;
+    let doc: InventoryDocument = serde_json::from_value(snapshot.document.clone())?;
+    Ok(doc)
+}
+
+/// Loads configuration and persistent agent UUID from `paths` (falling back cleanly to
+/// defaults / user data dir / ephemeral UUID when unwritable) and runs a single offline
+/// inventory collection pass.
+pub async fn collect_inventory_once(paths: &ResolvedPaths) -> Result<InventoryDocument, AppError> {
+    let config = if paths.config_path.exists() {
+        Config::from_file(&paths.config_path)?
+    } else {
+        Config::default()
+    };
+    config.validate()?;
+    let config = Arc::new(config);
+
+    let agent_id = load_or_create_agent_id(&agent_id_path(&paths.data_dir))
+        .or_else(|err| {
+            if paths.data_scope == PathScope::Global
+                && let Some(fallback_dir) = user_data_dir()
+            {
+                return load_or_create_agent_id(&agent_id_path(&fallback_dir));
+            }
+            Err(err)
+        })
+        .unwrap_or_else(|_| Uuid::new_v4());
+
+    collect_inventory_with_config(config, agent_id).await
+}
+
+/// Collects local inventory offline and writes the serialized JSON document to `output`.
+pub async fn export_inventory_to_file(
+    paths: &ResolvedPaths,
+    output: &Path,
+    pretty: bool,
+) -> Result<InventoryDocument, AppError> {
+    let doc = collect_inventory_once(paths).await?;
+    let json = if pretty {
+        serde_json::to_string_pretty(&doc)?
+    } else {
+        serde_json::to_string(&doc)?
+    };
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| AppError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::write(output, format!("{json}\n")).map_err(|source| AppError::Io {
+        path: output.to_path_buf(),
+        source,
+    })?;
+
+    Ok(doc)
+}
+
+/// Validates a raw JSON configuration string against BOTH `configuration-v1.schema.json`
+/// and strict fail-closed runtime validation (`Config::from_json_str`).
+pub fn validate_config_json(raw: &str) -> Result<Config, AppError> {
+    let schema_val: serde_json::Value = serde_json::from_str(CONFIG_SCHEMA_JSON)?;
+    let validator = jsonschema::validator_for(&schema_val)
+        .map_err(|e| AppError::SchemaValidation(format!("failed to compile config schema: {e}")))?;
+    let instance: serde_json::Value = serde_json::from_str(raw)?;
+    if let Err(err) = validator.validate(&instance) {
+        return Err(AppError::SchemaValidation(err.to_string()));
+    }
+
+    let cfg = Config::from_json_str(raw)?;
+    Ok(cfg)
+}
+
+/// Reads and validates a configuration file against both `configuration-v1.schema.json`
+/// and strict runtime rules.
+pub fn validate_config_file(config_path: &Path) -> Result<Config, AppError> {
+    if !config_path.exists() {
+        return Err(AppError::InvalidState(format!(
+            "configuration file '{}' does not exist",
+            config_path.display()
+        )));
+    }
+    let raw = fs::read_to_string(config_path).map_err(|source| AppError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    validate_config_json(&raw)
+}
+
+/// Generates a 256-bit high-entropy CSPRNG password (43 URL-safe base64 characters).
+pub fn generate_high_entropy_password() -> String {
+    let mut entropy = [0u8; 32];
+    OsRng.fill_bytes(&mut entropy);
+    URL_SAFE_NO_PAD.encode(entropy)
+}
+
+/// Writes `password` to `path` with restricted permissions (`0600` on Unix).
+pub fn write_password_file(path: &Path, password: &str) -> Result<(), AppError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| AppError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(path).map_err(|source| AppError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.write_all(format!("{password}\n").as_bytes())
+        .map_err(|source| AppError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
+
+/// Loads and validates the existing ML-DSA-65 server certificate configured in `config`
+/// or managed under `data_dir/tls/`.
+pub fn load_existing_certificate(
+    config: &Config,
+    data_dir: &Path,
+) -> Result<LoadedCertificateMaterial, AppError> {
+    let (cert_path, key_path) = match (&config.tls.certificate_file, &config.tls.private_key_file) {
+        (Some(c), Some(k)) => (c.clone(), k.clone()),
+        _ => default_tls_paths(data_dir),
+    };
+    if !cert_path.exists() {
+        return Err(AppError::InvalidState(format!(
+            "certificate '{}' not found; run 'micro-otter init' first",
+            cert_path.display()
+        )));
+    }
+    Ok(load_and_validate_pem(&cert_path, &key_path)?)
+}
+
+/// Explicitly regenerates the managed self-signed ML-DSA-65 server certificate under `data_dir`.
+/// Refuses to overwrite when explicit `tls.certificate_file` or `tls.private_key_file` is set.
+pub fn regenerate_managed_certificate(
+    config: &Config,
+    data_dir: &Path,
+) -> Result<LoadedCertificateMaterial, AppError> {
+    if config.tls.certificate_file.is_some() || config.tls.private_key_file.is_some() {
+        return Err(AppError::InvalidState(
+            "refusing to regenerate: explicit tls.certificate_file/private_key_file is configured"
+                .to_string(),
+        ));
+    }
+    Ok(regenerate_certificate(
+        data_dir,
+        &config.server.listen_addresses,
+    )?)
+}
+
+/// Severity of an individual [`DoctorCheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorCheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// Single diagnostic finding produced by [`run_doctor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheck {
+    pub status: DoctorCheckStatus,
+    pub category: String,
+    pub message: String,
+}
+
+/// Structured diagnostic report returned by [`run_doctor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    /// Returns the number of fatal (`Fail`) findings.
+    pub fn fatal_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == DoctorCheckStatus::Fail)
+            .count()
+    }
+
+    /// Returns `true` when no fatal (`Fail`) findings were reported.
+    pub fn is_healthy(&self) -> bool {
+        self.fatal_count() == 0
+    }
+}
+
+/// Diagnoses configuration, security mode, persistent UUID, TLS certificate & key
+/// permissions, and enabled collectors without mutating state.
+pub fn run_doctor(config_path: &Path, data_dir: &Path) -> DoctorReport {
+    let mut checks = Vec::new();
+
+    // 1. Config check
+    let config = if config_path.exists() {
+        match Config::from_file(config_path) {
+            Ok(cfg) => {
+                checks.push(DoctorCheck {
+                    status: DoctorCheckStatus::Ok,
+                    category: "Config".to_string(),
+                    message: format!("{} (valid)", config_path.display()),
+                });
+                cfg
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    status: DoctorCheckStatus::Fail,
+                    category: "Config".to_string(),
+                    message: format!("{} ({err})", config_path.display()),
+                });
+                Config::default()
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            status: DoctorCheckStatus::Warn,
+            category: "Config".to_string(),
+            message: format!("{} not found (would use defaults)", config_path.display()),
+        });
+        Config::default()
+    };
+
+    // 2. Security mode
+    if config.is_low_security_mode() {
+        checks.push(DoctorCheck {
+            status: DoctorCheckStatus::Warn,
+            category: "Security mode".to_string(),
+            message: "LOW-SECURITY MODE (authentication.mode = \"none\")".to_string(),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            status: DoctorCheckStatus::Ok,
+            category: "Security mode".to_string(),
+            message: format!("authentication.mode = {:?}", config.authentication.mode),
+        });
+    }
+
+    // 3. Persistent UUID
+    let id_file = agent_id_path(data_dir);
+    if id_file.exists() {
+        match load_or_create_agent_id(&id_file) {
+            Ok(id) => checks.push(DoctorCheck {
+                status: DoctorCheckStatus::Ok,
+                category: "Agent ID".to_string(),
+                message: format!("{id} ({})", id_file.display()),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                status: DoctorCheckStatus::Fail,
+                category: "Agent ID".to_string(),
+                message: err.to_string(),
+            }),
+        }
+    } else {
+        checks.push(DoctorCheck {
+            status: DoctorCheckStatus::Warn,
+            category: "Agent ID".to_string(),
+            message: format!("{} not initialized yet", id_file.display()),
+        });
+    }
+
+    // 4. TLS certificate & key permissions
+    match load_existing_certificate(&config, data_dir) {
+        Ok(mat) => {
+            let days = mat.info.days_until_expiry;
+            if days <= EXPIRY_WARNING_DAYS {
+                checks.push(DoctorCheck {
+                    status: DoctorCheckStatus::Warn,
+                    category: "TLS Cert".to_string(),
+                    message: format!(
+                        "{} expires in {days} days (SHA-256: {})",
+                        mat.info.certificate_path.display(),
+                        mat.info.sha256_fingerprint
+                    ),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    status: DoctorCheckStatus::Ok,
+                    category: "TLS Cert".to_string(),
+                    message: format!(
+                        "ML-DSA-65 valid ({days} days remaining, SHA-256: {})",
+                        mat.info.sha256_fingerprint
+                    ),
+                });
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let key_path = config
+                    .tls
+                    .private_key_file
+                    .clone()
+                    .unwrap_or_else(|| default_tls_paths(data_dir).1);
+                if let Ok(meta) = fs::metadata(&key_path) {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        checks.push(DoctorCheck {
+                            status: DoctorCheckStatus::Warn,
+                            category: "Key permissions".to_string(),
+                            message: format!(
+                                "'{}' has mode {:o}; recommend 0600",
+                                key_path.display(),
+                                mode
+                            ),
+                        });
+                    } else {
+                        checks.push(DoctorCheck {
+                            status: DoctorCheckStatus::Ok,
+                            category: "Key permissions".to_string(),
+                            message: format!("'{}' ({:o})", key_path.display(), mode),
+                        });
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                status: DoctorCheckStatus::Warn,
+                category: "TLS Cert".to_string(),
+                message: err.to_string(),
+            });
+        }
+    }
+
+    // 5. Collectors
+    let collectors = build_collectors(&config);
+    let enabled_names: Vec<&str> = collectors.iter().map(|c| c.name()).collect();
+    checks.push(DoctorCheck {
+        status: DoctorCheckStatus::Ok,
+        category: format!(
+            "Collectors enabled ({}/{})",
+            enabled_names.len(),
+            InventorySection::COLLECTORS.len()
+        ),
+        message: enabled_names.join(", "),
+    });
+
+    DoctorReport { checks }
+}
+
+/// Handle to a running OTserver Micro-Otter agent (background scheduler + PQ-HTTPS server).
+pub struct RunningAgent {
+    agent_id: Uuid,
+    config: Arc<Config>,
+    active_data_dir: PathBuf,
+    local_addrs: Vec<SocketAddr>,
+    cert_info: CertificateInfo,
+    cache: Arc<InventoryCache>,
+    server_handle: ServerHandle,
+    scheduler_handle: SchedulerHandle,
+}
+
+impl RunningAgent {
+    /// Persistent agent UUID.
+    pub fn agent_id(&self) -> Uuid {
+        self.agent_id
+    }
+
+    /// Active validated configuration.
+    pub fn config(&self) -> &Arc<Config> {
+        &self.config
+    }
+
+    /// Active persistent data directory (after any global->user fallback).
+    pub fn active_data_dir(&self) -> &Path {
+        &self.active_data_dir
+    }
+
+    /// All bound TCP listener socket addresses.
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
+    }
+
+    /// Metadata of the active ML-DSA-65 server certificate.
+    pub fn cert_info(&self) -> &CertificateInfo {
+        &self.cert_info
+    }
+
+    /// Shared atomic in-memory inventory cache.
+    pub fn cache(&self) -> &Arc<InventoryCache> {
+        &self.cache
+    }
+
+    /// Returns a prominent warning message when running in low-security (`none`) mode.
+    pub fn low_security_warning(&self) -> Option<String> {
+        self.config.low_security_warning_message()
+    }
+
+    /// Gracefully stops the HTTPS server and background collector scheduler.
+    pub async fn shutdown(self) {
+        self.server_handle.shutdown().await;
+        self.scheduler_handle.shutdown().await;
+    }
+}
+
+/// Wires configuration, persistent UUID, ML-DSA-65 TLS, collectors, background scheduler,
+/// atomic cache, and PQ-TLS [`HttpsServer`], returning a [`RunningAgent`] handle.
+pub async fn start_agent(paths: &ResolvedPaths) -> Result<RunningAgent, AppError> {
+    start_agent_with_port_override(paths, None).await
+}
+
+/// Same as [`start_agent`], allowing an optional port override (e.g. `Some(0)` for
+/// OS-assigned ephemeral ports in embedded or test scenarios).
+pub async fn start_agent_with_port_override(
+    paths: &ResolvedPaths,
+    port_override: Option<u16>,
+) -> Result<RunningAgent, AppError> {
+    let config_path = &paths.config_path;
+
+    // 1. Load or initialize configuration
+    let config = if config_path.exists() {
+        Config::from_file(config_path)?
+    } else {
+        match load_or_init_config(config_path, true) {
+            Ok((cfg, _)) => {
+                info!(path = %config_path.display(), "initialized default configuration");
+                cfg
+            }
+            Err(err) => {
+                warn!(
+                    path = %config_path.display(),
+                    error = %err,
+                    "config file not found and could not be created; starting with built-in defaults"
+                );
+                Config::default()
+            }
+        }
+    };
+
+    // 2. Strict fail-closed config validation
+    config.validate()?;
+    let config = Arc::new(config);
+
+    // 3. Load or generate persistent installation UUID (with global->user fallback if needed)
+    let mut active_data_dir = paths.data_dir.clone();
+    let agent_id = match load_or_create_agent_id(&agent_id_path(&active_data_dir)) {
+        Ok(id) => id,
+        Err(ConfigError::Io { source, .. })
+            if source.kind() == io::ErrorKind::PermissionDenied
+                && paths.data_scope == PathScope::Global =>
+        {
+            if let Some(fallback_dir) = user_data_dir() {
+                warn!(
+                    global_data_dir = %active_data_dir.display(),
+                    user_data_dir = %fallback_dir.display(),
+                    "global data directory is not accessible; falling back to user data directory"
+                );
+                active_data_dir = fallback_dir;
+                load_or_create_agent_id(&agent_id_path(&active_data_dir))?
+            } else {
+                return Err(AppError::Io {
+                    path: active_data_dir,
+                    source,
+                });
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let agent_info = AgentInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        id: agent_id,
+    };
+
+    // 4. Load or generate ML-DSA-65 server certificate (fail closed on explicit invalid cert)
+    let cert_material = match load_or_generate_server_cert(
+        &config.tls,
+        &active_data_dir,
+        &config.server.listen_addresses,
+    ) {
+        Ok(mat) => mat,
+        Err(CertificateError::Io { source, .. })
+            if source.kind() == io::ErrorKind::PermissionDenied
+                && paths.data_scope == PathScope::Global
+                && config.tls.certificate_file.is_none()
+                && config.tls.private_key_file.is_none() =>
+        {
+            if let Some(fallback_dir) = user_data_dir()
+                && fallback_dir != active_data_dir
+            {
+                warn!(
+                    global_data_dir = %active_data_dir.display(),
+                    user_data_dir = %fallback_dir.display(),
+                    "global TLS data directory is not accessible; falling back to user data directory"
+                );
+                active_data_dir = fallback_dir;
+                load_or_generate_server_cert(
+                    &config.tls,
+                    &active_data_dir,
+                    &config.server.listen_addresses,
+                )?
+            } else {
+                return Err(AppError::Io {
+                    path: active_data_dir,
+                    source,
+                });
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    if cert_material.info.days_until_expiry <= EXPIRY_WARNING_DAYS {
+        warn!(
+            days_remaining = cert_material.info.days_until_expiry,
+            not_after = %cert_material.info.not_after,
+            "server TLS certificate is expiring soon"
+        );
+    }
+
+    // 5. Validate mandatory PQ-TLS 1.3 profile early before starting collectors
+    let _ = build_server_tls_config(&config, &cert_material)?;
+
+    // 6. Initialize override engine, atomic cache, and collectors
+    let evaluator = SourceEvaluator::new(config.commands.clone());
+    let override_engine = Arc::new(OverrideEngine::new(evaluator)?);
+    let cache = Arc::new(InventoryCache::new(
+        agent_info,
+        Arc::clone(&config),
+        override_engine,
+    ));
+    let collectors = build_collectors(&config);
+
+    // 7. Start background scheduler with bounded initial collection
+    let scheduler = InventoryScheduler::new(
+        Arc::clone(&config),
+        Arc::clone(&cache),
+        collectors,
+        SchedulerConfig::default(),
+    );
+    let scheduler_handle = scheduler.start().await;
+
+    // 8. Bind and start PQ-TLS HTTPS server
+    let server = HttpsServer::bind_with_port_override(
+        Arc::clone(&config),
+        Arc::clone(&cache),
+        &active_data_dir,
+        port_override,
+    )
+    .await?;
+    let local_addrs = server.local_addrs().to_vec();
+    let cert_info = server.cert_info().clone();
+    let server_handle = server.start();
+
+    info!(
+        agent_id = %agent_id,
+        listeners = ?local_addrs,
+        cert_fingerprint = %cert_info.sha256_fingerprint,
+        "OTserver Micro-Otter serving PQ-TLS 1.3 inventory API"
+    );
+
+    Ok(RunningAgent {
+        agent_id,
+        config,
+        active_data_dir,
+        local_addrs,
+        cert_info,
+        cache,
+        server_handle,
+        scheduler_handle,
+    })
+}

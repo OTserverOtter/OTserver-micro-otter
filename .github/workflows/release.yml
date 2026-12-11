@@ -1,0 +1,324 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Pre-Release Gate
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        id: version
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = cargo["package"]["version"]
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+
+          if event_name == "push" and os.environ.get("GITHUB_REF", "").startswith("refs/tags/"):
+              expected_tag = f"v{cargo_version}"
+              if ref_name != expected_tag:
+                  print(
+                      f"::error::Tag '{ref_name}' does not match Cargo.toml package.version "
+                      f"'{cargo_version}' (expected '{expected_tag}').",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              release_tag = ref_name
+              is_prerelease = "true" if "-" in cargo_version else "false"
+          else:
+              release_tag = f"v{cargo_version}-dryrun"
+              is_prerelease = "true"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+
+          print(f"Release tag: {release_tag} (prerelease={is_prerelease})")
+          PY
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Static security & contract guards
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          errors = []
+
+          # 1. Verify #![forbid(unsafe_code)] in src/lib.rs and src/main.rs
+          for rel in ("src/lib.rs", "src/main.rs"):
+              text = pathlib.Path(rel).read_text(encoding="utf-8")
+              if not any(line.strip() == "#![forbid(unsafe_code)]" for line in text.splitlines()):
+                  errors.append(f"{rel}: missing #![forbid(unsafe_code)]")
+
+          # 2. Verify tls12 is NOT enabled in [dependencies] (or target dependencies) of Cargo.toml
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          dep_tables = [("dependencies", cargo.get("dependencies", {}))]
+          for target_cfg, tbl in cargo.get("target", {}).items():
+              if isinstance(tbl, dict) and "dependencies" in tbl:
+                  dep_tables.append((f"target.{target_cfg}.dependencies", tbl["dependencies"]))
+          for section, deps in dep_tables:
+              for name, spec in deps.items():
+                  if isinstance(spec, dict):
+                      features = spec.get("features", [])
+                      if "tls12" in features:
+                          errors.append(f"Cargo.toml [{section}].{name}: forbidden 'tls12' feature enabled")
+
+          # 3. Verify Win32_Product is never invoked in executable Rust code in src/
+          token_re = re.compile(
+              r'r#*"[\s\S]*?"#*|"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/'
+          )
+          for rs_file in sorted(pathlib.Path("src").rglob("*.rs")):
+              src = rs_file.read_text(encoding="utf-8")
+              code_only = token_re.sub(
+                  lambda m: "" if m.group(0).startswith(("//", "/*")) else m.group(0),
+                  src,
+              )
+              if "Win32_Product" in code_only:
+                  errors.append(f"{rs_file}: forbidden executable reference to Win32_Product")
+
+          # 4. Verify all JSON schemas in contracts/ and examples in examples/ are valid JSON
+          for directory in ("contracts", "examples"):
+              json_files = sorted(pathlib.Path(directory).glob("*.json"))
+              if not json_files:
+                  errors.append(f"{directory}/: expected at least one .json file")
+              for jf in json_files:
+                  try:
+                      json.loads(jf.read_text(encoding="utf-8"))
+                  except json.JSONDecodeError as exc:
+                      errors.append(f"{jf}: invalid JSON ({exc})")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          print("All static security and contract guards passed.")
+          PY
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test (unit, security, compatibility & CLI)
+        run: cargo test --locked --all-targets
+
+  build-linux:
+    name: Build (${{ matrix.artifact_target }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_target: linux-x86_64
+            target: x86_64-unknown-linux-musl
+            image: ghcr.io/rust-cross/rust-musl-cross:x86_64-musl
+          - artifact_target: linux-arm64
+            target: aarch64-unknown-linux-musl
+            image: ghcr.io/rust-cross/rust-musl-cross:aarch64-musl
+          - artifact_target: linux-armv7
+            target: armv7-unknown-linux-musleabihf
+            image: ghcr.io/rust-cross/rust-musl-cross:armv7-musleabihf
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure current stable Rust toolchain and target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static musl release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin micro-otter
+
+      - name: Enforce 15 MiB binary size ceiling and static linkage
+        run: |
+          BIN="target/${{ matrix.target }}/release/micro-otter"
+          MAX_BYTES=15728640
+          SIZE=$(stat -c%s "$BIN")
+          echo "Release binary size (${{ matrix.artifact_target }}): ${SIZE} bytes (limit: ${MAX_BYTES} bytes)"
+          if [ "$SIZE" -gt "$MAX_BYTES" ]; then
+            echo "::error::Release binary ${BIN} is ${SIZE} bytes, exceeding 15 MiB (${MAX_BYTES} bytes) ceiling."
+            exit 1
+          fi
+          if command -v readelf >/dev/null 2>&1; then
+            if readelf -d "$BIN" 2>/dev/null | grep -q '(NEEDED)'; then
+              echo "::error::Expected static musl binary without dynamic library dependencies:"
+              readelf -d "$BIN"
+              exit 1
+            fi
+            echo "Verified static ELF binary (no NEEDED shared libraries)."
+          fi
+
+      - name: Package tar.gz release archive
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          ARTIFACT_TARGET: ${{ matrix.artifact_target }}
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          STAGE_NAME="micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          mkdir -p "${STAGE_DIR}/contracts" "${STAGE_DIR}/packaging"
+          install -m 0755 "target/${RUST_TARGET}/release/micro-otter" "${STAGE_DIR}/micro-otter"
+          cp LICENSE README.md "${STAGE_DIR}/"
+          cp contracts/LICENSE "${STAGE_DIR}/contracts/LICENSE"
+          cp -r examples "${STAGE_DIR}/examples"
+          cp -r packaging/linux "${STAGE_DIR}/packaging/linux"
+          tar -C dist -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+          rm -rf "${STAGE_DIR}"
+          ls -lh "dist/${STAGE_NAME}.tar.gz"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_target }}
+          path: dist/micro-otter-*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (windows-x86_64)
+    needs: verify
+    runs-on: windows-latest
+    env:
+      # Statically link the MSVC CRT so micro-otter.exe runs standalone on
+      # Windows 10/11/Server/IoT LTSC without requiring the VC++ Redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc-crt-static
+
+      - name: Build standalone Windows release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin micro-otter
+
+      - name: Enforce 15 MiB binary size ceiling
+        shell: pwsh
+        run: |
+          $bin = "target\x86_64-pc-windows-msvc\release\micro-otter.exe"
+          $maxBytes = 15728640
+          $size = (Get-Item $bin).Length
+          Write-Host "Release binary size (windows-x86_64): $size bytes (limit: $maxBytes bytes)"
+          if ($size -gt $maxBytes) {
+            Write-Error "Release binary $bin is $size bytes, exceeding 15 MiB ($maxBytes bytes) ceiling."
+            exit 1
+          }
+
+      - name: Package zip release archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+        run: |
+          $stageName = "micro-otter-$($env:RELEASE_TAG)-windows-x86_64"
+          $stageDir = Join-Path "dist" $stageName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "contracts") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "packaging") | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\micro-otter.exe" -Destination $stageDir
+          Copy-Item "LICENSE", "README.md" -Destination $stageDir
+          Copy-Item "contracts\LICENSE" -Destination (Join-Path $stageDir "contracts\LICENSE")
+          Copy-Item "examples" -Destination (Join-Path $stageDir "examples") -Recurse
+          Copy-Item "packaging\windows" -Destination (Join-Path $stageDir "packaging\windows") -Recurse
+          $zipPath = Join-Path "dist" "$stageName.zip"
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+          Remove-Item $stageDir -Recurse -Force
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/micro-otter-*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums & Publish GitHub Release
+    needs: [verify, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          LC_ALL=C ls -1 micro-otter-*.tar.gz micro-otter-*.zip | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/micro-otter-*.tar.gz
+            dist/micro-otter-*.zip
+            dist/SHA256SUMS.txt
