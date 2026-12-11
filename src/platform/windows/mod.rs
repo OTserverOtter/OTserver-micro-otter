@@ -178,7 +178,9 @@ pub async fn collect_os() -> Result<CollectorOutput, CollectorError> {
 
     let last_boot_time = {
         let bt = System::boot_time();
-        (bt > 0).then(|| bt as i64).and_then(format_unix_epoch_utc)
+        (bt > 0)
+            .then_some(bt as i64)
+            .and_then(format_unix_epoch_utc)
     };
 
     let info = OsInfo {

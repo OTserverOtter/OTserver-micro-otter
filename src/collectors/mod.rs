@@ -190,6 +190,7 @@ mod tests {
         parse_yyyymmdd_to_utc,
     };
     use crate::config::{Config, OutputType, SourceConfig};
+    #[cfg(target_os = "linux")]
     use crate::inventory::{AgentInfo, InventoryDocument, OsFamily};
 
     #[test]
