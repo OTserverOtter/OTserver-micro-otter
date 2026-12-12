@@ -9,9 +9,8 @@
 
 use std::sync::Arc;
 
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs as rustls_aws_lc};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
@@ -20,11 +19,7 @@ use crate::server::certificates::{
     CertificateError, LoadedCertificateMaterial, load_and_validate_ca_bundle,
 };
 
-/// Verification algorithm set restricted strictly to ML-DSA-65 (FIPS 204).
-pub(crate) static ML_DSA_65_VERIFY_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[webpki::aws_lc_rs::ML_DSA_65],
-    mapping: &[(SignatureScheme::ML_DSA_65, &[webpki::aws_lc_rs::ML_DSA_65])],
-};
+pub use crate::pq_tls::strict_pq_crypto_provider;
 
 /// Errors building the mandatory PQ-TLS configuration.
 #[derive(Debug, Error)]
@@ -40,24 +35,6 @@ pub enum TlsError {
 
     #[error("failed to build client certificate verifier: {0}")]
     ClientVerifier(String),
-}
-
-/// Constructs the strict mandatory PQ-TLS [`CryptoProvider`]:
-/// - Key exchange: `X25519MLKEM768` only
-/// - Ciphers: `TLS13_AES_256_GCM_SHA384`, `TLS13_CHACHA20_POLY1305_SHA256` only
-/// - Signature verification: `ML_DSA_65` only
-pub fn strict_pq_crypto_provider() -> Arc<CryptoProvider> {
-    let default = rustls_aws_lc::default_provider();
-    Arc::new(CryptoProvider {
-        cipher_suites: vec![
-            rustls_aws_lc::cipher_suite::TLS13_AES_256_GCM_SHA384,
-            rustls_aws_lc::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        ],
-        kx_groups: vec![rustls_aws_lc::kx_group::X25519MLKEM768],
-        signature_verification_algorithms: ML_DSA_65_VERIFY_ALGS,
-        secure_random: default.secure_random,
-        key_provider: default.key_provider,
-    })
 }
 
 /// Builds the mandatory PQ-TLS 1.3 [`rustls::ServerConfig`] for Micro-Otter.

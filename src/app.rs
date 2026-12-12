@@ -10,11 +10,9 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use thiserror::Error;
@@ -22,6 +20,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::cache::InventoryCache;
+use crate::collect::CollectError;
 use crate::collectors::build_collectors;
 use crate::config::{
     Config, ConfigError, PathScope, ResolvedPaths, load_or_create_agent_id, user_data_dir,
@@ -39,9 +38,6 @@ use crate::sources::SourceEvaluator;
 
 /// Embedded JSON Schema for `configuration-v1.schema.json`.
 pub const CONFIG_SCHEMA_JSON: &str = include_str!("../contracts/configuration-v1.schema.json");
-
-/// Default per-collector timeout used for one-shot offline collection.
-const ONE_SHOT_COLLECTOR_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Errors returned by high-level [`crate::app`] operations.
 #[derive(Debug, Error)]
@@ -168,56 +164,14 @@ pub async fn collect_inventory_with_config(
     config: Arc<Config>,
     agent_id: Uuid,
 ) -> Result<InventoryDocument, AppError> {
-    config.validate()?;
-
-    let agent_info = AgentInfo {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        id: agent_id,
-    };
-
-    let evaluator = SourceEvaluator::new(config.commands.clone());
-    let override_engine = Arc::new(OverrideEngine::new(evaluator)?);
-    let cache = Arc::new(InventoryCache::new(
-        agent_info,
-        Arc::clone(&config),
-        override_engine,
-    ));
-
-    let collectors = build_collectors(&config);
-    for collector in collectors {
-        let section = collector.section();
-        let attempt_time = Utc::now();
-        let start = Instant::now();
-        let res = tokio::time::timeout(ONE_SHOT_COLLECTOR_TIMEOUT, collector.collect()).await;
-        let duration_ms = start.elapsed().as_millis() as u64;
-        match res {
-            Ok(Ok(output)) => {
-                cache
-                    .record_collector_success(section, output, attempt_time, duration_ms)
-                    .await;
-            }
-            Ok(Err(err)) => {
-                cache
-                    .record_collector_failure(section, &err.sanitized(), attempt_time, duration_ms)
-                    .await;
-            }
-            Err(_) => {
-                cache
-                    .record_collector_failure(
-                        section,
-                        "collector timed out",
-                        attempt_time,
-                        duration_ms,
-                    )
-                    .await;
-            }
-        }
-    }
-
-    cache.refresh_overrides().await;
-    let snapshot = cache.snapshot().await;
-    let doc: InventoryDocument = serde_json::from_value(snapshot.document.clone())?;
-    Ok(doc)
+    crate::collect::collect_inventory_with_config(config, agent_id)
+        .await
+        .map_err(|err| match err {
+            CollectError::InvalidOptions(msg) => AppError::InvalidState(msg),
+            CollectError::Config(e) => AppError::Config(e),
+            CollectError::Override(e) => AppError::Override(e),
+            CollectError::Json(e) => AppError::Json(e),
+        })
 }
 
 /// Loads configuration and persistent agent UUID from `paths` (falling back cleanly to

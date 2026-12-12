@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(feature = "server")]
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -33,11 +34,13 @@ pub struct RenderedResponse {
 
 /// Borrowed or owned response payload used on the HTTP hot path to avoid redundant
 /// copies on `304 Not Modified`, `HEAD`, and uncompressed `GET` responses.
+#[cfg(feature = "server")]
 pub(crate) enum RenderedPayload<'a> {
     Borrowed { bytes: &'a [u8], etag: &'a str },
     Owned { bytes: Vec<u8>, etag: String },
 }
 
+#[cfg(feature = "server")]
 impl<'a> RenderedPayload<'a> {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
@@ -139,6 +142,7 @@ impl InventorySnapshot {
     }
 
     /// Borrows preassembled `GET /` bytes and ETag without allocating.
+    #[cfg(feature = "server")]
     pub(crate) fn render_root_borrowed(&self) -> RenderedPayload<'_> {
         RenderedPayload::Borrowed {
             bytes: &self.root_bytes,
@@ -155,6 +159,7 @@ impl InventorySnapshot {
     }
 
     /// Borrows preassembled `GET /api/v1/all` bytes and ETag without allocating.
+    #[cfg(feature = "server")]
     pub(crate) fn render_all_borrowed(&self) -> RenderedPayload<'_> {
         RenderedPayload::Borrowed {
             bytes: &self.all_bytes,
@@ -182,6 +187,7 @@ impl InventorySnapshot {
     }
 
     /// Renders `GET /api/v1/all?include=...` as an owned [`RenderedPayload`].
+    #[cfg(feature = "server")]
     pub(crate) fn render_included_payload(
         &self,
         fields: &[IncludeField],
@@ -206,6 +212,7 @@ impl InventorySnapshot {
     }
 
     /// Borrows preassembled `GET /api/v1/{section}` bytes and ETag without allocating.
+    #[cfg(feature = "server")]
     pub(crate) fn render_section_borrowed(&self, section: InventorySection) -> RenderedPayload<'_> {
         if let Some(resp) = self.section_responses.get(&section) {
             RenderedPayload::Borrowed {
@@ -230,6 +237,7 @@ impl InventorySnapshot {
     }
 
     /// Borrows preassembled `GET /api/v1/status` bytes and ETag without allocating.
+    #[cfg(feature = "server")]
     pub(crate) fn render_status_borrowed(&self) -> RenderedPayload<'_> {
         RenderedPayload::Borrowed {
             bytes: &self.status_bytes,

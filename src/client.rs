@@ -32,7 +32,6 @@ use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use jsonschema::Validator;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::verify_tls13_signature;
 use rustls::{
@@ -48,14 +47,14 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::inventory::{InventoryDocument, InventorySection, RootIdentification, StatusResponse};
-use crate::overrides::built_in_inventory_schema;
-use crate::server::certificates::{
-    CertificateError, inspect_and_validate_der, load_and_validate_ca_bundle,
+use crate::pq_tls::{
+    CertificateError, ML_DSA_65_VERIFY_ALGS, inspect_and_validate_der, load_and_validate_ca_bundle,
+    strict_pq_crypto_provider,
 };
-use crate::server::tls::{ML_DSA_65_VERIFY_ALGS, strict_pq_crypto_provider};
+use crate::schema::{InventoryValidationError, InventoryValidator, parse_inventory_slice};
 
 /// Default Micro-Otter HTTPS port.
-pub const DEFAULT_CLIENT_PORT: u16 = 47883;
+pub const DEFAULT_CLIENT_PORT: u16 = 7984;
 
 /// Default maximum decompressed HTTP response size (32 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -164,7 +163,7 @@ impl fmt::Debug for ClientAuth {
 pub struct MicroOtterClientConfig {
     /// Target hostname or IP address (e.g. `"127.0.0.1"` or `"plc-gateway.local"`).
     pub host: String,
-    /// Target HTTPS port (defaults to [`DEFAULT_CLIENT_PORT`] = `47883`).
+    /// Target HTTPS port (defaults to [`DEFAULT_CLIENT_PORT`] = `7984`).
     pub port: u16,
     /// Optional TLS SNI / hostname verification override (defaults to `host`).
     pub server_name: Option<String>,
@@ -228,7 +227,7 @@ pub struct MicroOtterClient {
     connect_timeout: Duration,
     request_timeout: Duration,
     accept_gzip: bool,
-    schema_validator: Option<Validator>,
+    schema_validator: Option<InventoryValidator>,
     max_response_bytes: usize,
 }
 
@@ -317,10 +316,9 @@ impl MicroOtterClient {
         // Build strict PQ-TLS 1.3 ClientConfig
         let tls_config = build_client_tls_config(&config.trust, mtls_credentials)?;
 
-        // Pre-compile built-in inventory-v1 JSON Schema validator if requested
+        // Pre-compile authoritative inventory-v1 JSON Schema validator if requested
         let schema_validator = if config.validate_schema {
-            let schema = built_in_inventory_schema();
-            let compiled = jsonschema::validator_for(&schema).map_err(|e| {
+            let compiled = InventoryValidator::new().map_err(|e| {
                 ClientError::SchemaValidation(format!("failed to compile v1 schema: {e}"))
             })?;
             Some(compiled)
@@ -361,7 +359,6 @@ impl MicroOtterClient {
         include: Option<&[InventorySection]>,
         if_none_match: Option<&str>,
     ) -> Result<FetchOutcome<InventoryDocument>, ClientError> {
-        let is_filtered = include.is_some_and(|s| !s.is_empty());
         let path = match include {
             Some(sections) if !sections.is_empty() => {
                 let joined = sections
@@ -377,17 +374,14 @@ impl MicroOtterClient {
         match self.send_get(&path, if_none_match).await? {
             RawFetchResponse::NotModified { etag } => Ok(FetchOutcome::NotModified { etag }),
             RawFetchResponse::Ok { body, etag } => {
-                if !is_filtered && let Some(validator) = &self.schema_validator {
-                    let value: serde_json::Value = serde_json::from_slice(&body)?;
-                    if let Err(err) = validator.validate(&value) {
-                        return Err(ClientError::SchemaValidation(err.to_string()));
-                    }
-                    let doc: InventoryDocument = serde_json::from_value(value)?;
-                    Ok(FetchOutcome::Modified { data: doc, etag })
+                let doc = if let Some(validator) = &self.schema_validator {
+                    validator
+                        .parse_and_validate_slice(&body)
+                        .map_err(map_validation_error)?
                 } else {
-                    let doc: InventoryDocument = serde_json::from_slice(&body)?;
-                    Ok(FetchOutcome::Modified { data: doc, etag })
-                }
+                    parse_inventory_slice(&body).map_err(map_validation_error)?
+                };
+                Ok(FetchOutcome::Modified { data: doc, etag })
             }
         }
     }
@@ -583,6 +577,13 @@ impl MicroOtterClient {
 enum RawFetchResponse {
     Ok { body: Vec<u8>, etag: Option<String> },
     NotModified { etag: Option<String> },
+}
+
+fn map_validation_error(err: InventoryValidationError) -> ClientError {
+    match err {
+        InventoryValidationError::Json(e) => ClientError::Json(e),
+        other => ClientError::SchemaValidation(other.to_string()),
+    }
 }
 
 /// Decompresses gzip bytes with a hard output size cap to guard against gzip bombs.

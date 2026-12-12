@@ -14,7 +14,7 @@ Micro-Otter serves its API exclusively over HTTPS. Plaintext HTTP is **MUST NOT*
 - **Server & Client Signatures**: **ML-DSA-65** (FIPS 204) certificates and signatures **MUST** be used.
   - When `tls.certificate_file` and `tls.private_key_file` are omitted (`null`), the agent **MUST** generate and persist a self-signed ML-DSA-65 certificate and key on first startup.
   - Specifying only one of `certificate_file` or `private_key_file` is a fatal configuration error.
-- **Default Port**: TCP `47883` (`server.port`).
+- **Default Port**: TCP `7984` (`server.port`).
 - **Network Allow-List**: Incoming connections whose peer IP is not matched by `server.allowed_networks` **MUST** be rejected before serving any API response.
 
 ## 2. Authentication Modes

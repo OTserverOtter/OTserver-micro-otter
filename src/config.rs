@@ -17,7 +17,7 @@ use crate::inventory::InventorySection;
 pub const CONFIG_VERSION: u32 = 1;
 
 /// Default HTTPS listen port for OTserver Micro-Otter.
-pub const DEFAULT_PORT: u16 = 47883;
+pub const DEFAULT_PORT: u16 = 7984;
 
 /// Protected top-level inventory paths that cannot be targeted by overrides.
 pub const PROTECTED_OVERRIDE_ROOTS: [&str; 6] = [
@@ -1056,7 +1056,7 @@ mod tests {
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.config_version, 1);
         assert_eq!(cfg.server.listen_addresses, vec!["0.0.0.0", "::"]);
-        assert_eq!(cfg.server.port, 47883);
+        assert_eq!(cfg.server.port, 7984);
         assert_eq!(cfg.server.allowed_networks, vec!["0.0.0.0/0", "::/0"]);
         assert!(cfg.server.compression);
         assert_eq!(cfg.server.max_connections, 16);

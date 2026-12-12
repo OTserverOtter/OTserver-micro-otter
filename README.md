@@ -18,7 +18,7 @@
 
 ## API Endpoints
 
-Default listener: `https://<host>:47883`
+Default listener: `https://<host>:7984`
 
 | Endpoint | Description |
 |---|---|
@@ -64,7 +64,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ### Building from Source
 
-OTserver Micro-Otter runs cleanly **without root or Administrator privileges** by default (listening on unprivileged port `47883` and storing config/state in user directories):
+OTserver Micro-Otter runs cleanly **without root or Administrator privileges** by default (listening on unprivileged port `7984` and storing config/state in user directories):
 
 ```bash
 cargo build --release
@@ -98,11 +98,39 @@ When `--data-dir` is omitted, the data directory is paired with the resolved con
 
 ## Using as a Rust Library (Otter Integration)
 
-OTserver Otter and other Rust applications can import `micro-otter` as a pure library crate without CLI dependencies (`clap`, `tracing-subscriber`):
+OTserver Otter and other Rust applications can import `micro-otter` as a library crate with fine-grained Cargo features:
+
+| Feature | Description |
+|---|---|
+| *(none / `default-features = false`)* | Pure `inventory-v1` serde types (`InventoryDocument`, `InventorySection`, ...) and typed envelope parser (`parse_inventory_str`, `parse_inventory_slice`). |
+| `schema` | Draft 2020-12 JSON Schema validation against `contracts/inventory-v1.schema.json` (`InventoryValidator`, `parse_and_validate_inventory_*`, `validate_inventory_document`). |
+| `collect` | In-process host inventory collection (`collect_inventory(&CollectOptions)`) honoring section selection, with no HTTP server, TLS stack, or CLI dependencies. Implies `schema`. |
+| `client` | Mandatory PQ-TLS 1.3 (`X25519MLKEM768` + `ML-DSA-65`) HTTPS client (`MicroOtterClient`) for polling remote agents over `/api/v1/all`. Implies `schema`. |
+| `server` | Embedded PQ-TLS HTTPS server, background scheduler, and `micro_otter::app` lifecycle helpers. Implies `collect`. |
+| `cli` | Enables the `micro-otter` binary (`clap`, `tracing-subscriber`). Implies `server`. |
 
 ```toml
 [dependencies]
-micro-otter = { path = "../OTserver-micro-otter", default-features = false }
+micro-otter = { path = "../OTserver-micro-otter", default-features = false, features = ["collect", "client"] }
+```
+
+### Collecting Local Host Inventory In-Process
+
+```rust,no_run
+use micro_otter::{CollectOptions, InventorySection, collect_inventory, validate_inventory_document};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let opts = CollectOptions::with_sections([
+    InventorySection::Identity,
+    InventorySection::Hardware,
+    InventorySection::Os,
+    InventorySection::Network,
+    InventorySection::Software,
+]);
+let doc = collect_inventory(&opts).await?;
+validate_inventory_document(&doc)?;
+# Ok(())
+# }
 ```
 
 ### Polling an Endpoint Over Mandatory PQ-TLS 1.3
@@ -116,7 +144,7 @@ use micro_otter::{
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let cfg = MicroOtterClientConfig::new(
     "192.168.10.25",
-    47883,
+    7984,
     ClientTrustPolicy::PinnedFingerprint {
         sha256_hex: "aa:bb:cc:...".into(),
     },

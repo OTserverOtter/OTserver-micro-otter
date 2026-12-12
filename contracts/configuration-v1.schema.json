@@ -37,7 +37,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535,
-          "default": 47883,
+          "default": 7984,
           "description": "TCP port for the HTTPS listener."
         },
         "allowed_networks": {
