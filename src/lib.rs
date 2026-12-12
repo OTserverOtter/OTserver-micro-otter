@@ -100,4 +100,6 @@ pub use crate::client::{
 
 // Embedded agent & server lifecycle re-exports (`feature = "server"`).
 #[cfg(feature = "server")]
-pub use crate::app::{AppError, DoctorReport, InitResult, RunningAgent};
+pub use crate::app::{
+    AppError, DoctorReport, InitOptions, InitResult, InitSecurity, RunningAgent,
+};

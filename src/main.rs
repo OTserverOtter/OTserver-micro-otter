@@ -18,13 +18,13 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use micro_otter::app::{
-    AppError, DoctorCheckStatus, collect_inventory_once, export_inventory_to_file,
-    generate_high_entropy_password, init_installation, load_existing_certificate,
-    regenerate_managed_certificate, run_doctor, start_agent, validate_config_file,
-    write_password_file,
+    AppError, DoctorCheckStatus, InitOptions, InitSecurity, collect_inventory_once,
+    export_inventory_to_file, generate_high_entropy_password, init_installation_with_options,
+    load_existing_certificate, regenerate_managed_certificate, run_doctor, start_agent,
+    validate_config_file, write_password_file,
 };
 use micro_otter::config::{
-    CONFIG_VERSION, Config, ResolvedPaths, resolve_init_paths, resolve_paths,
+    AuthMode, CONFIG_VERSION, Config, ResolvedPaths, resolve_init_paths, resolve_paths,
 };
 use micro_otter::inventory::{INVENTORY_SCHEMA_NAME, INVENTORY_SCHEMA_VERSION};
 use micro_otter::server::certificates::EXPIRY_WARNING_DAYS;
@@ -56,6 +56,9 @@ enum Commands {
         /// Initialize in global system directories instead of user directories.
         #[arg(long, conflicts_with = "config")]
         global: bool,
+        /// Configure HTTP Basic password authentication over PQ-TLS during initialization.
+        #[arg(long, value_name = "PASSWORD")]
+        password: Option<String>,
     },
     /// Run the read-only PQ-TLS HTTPS inventory server.
     Serve,
@@ -135,9 +138,9 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Init { global } => {
+        Commands::Init { global, password } => {
             let paths = resolve_init_paths(global, cli.config, cli.data_dir);
-            cmd_init(&paths, global)
+            cmd_init(&paths, global, password)
         }
         Commands::Serve => {
             let paths = resolve_paths(cli.config, cli.data_dir);
@@ -187,8 +190,23 @@ fn format_global_permission_hint(err: &AppError, global: bool) -> String {
     }
 }
 
-fn cmd_init(paths: &ResolvedPaths, global: bool) -> Result<(), String> {
-    let result = init_installation(paths).map_err(|e| format_global_permission_hint(&e, global))?;
+fn cmd_init(
+    paths: &ResolvedPaths,
+    global: bool,
+    password: Option<String>,
+) -> Result<(), String> {
+    let options = match password {
+        Some(password) => InitOptions {
+            security: InitSecurity::Password {
+                password,
+                username: None,
+                password_file: None,
+            },
+        },
+        None => InitOptions::default(),
+    };
+    let result = init_installation_with_options(paths, &options)
+        .map_err(|e| format_global_permission_hint(&e, global))?;
 
     println!("OTserver Micro-Otter initialized:");
     println!(
@@ -202,11 +220,22 @@ fn cmd_init(paths: &ResolvedPaths, global: bool) -> Result<(), String> {
     );
     println!("  data_dir:    {}", result.data_dir.display());
     println!("  agent_id:    {}", result.agent_id);
+    println!("  auth_mode:   {:?}", result.auth_mode);
+    if let Some(pw_file) = &result.password_file {
+        println!("  password:    {}", pw_file.display());
+    }
     println!(
         "  certificate: {}",
         result.certificate.certificate_path.display()
     );
     println!("  fingerprint: {}", result.certificate.sha256_fingerprint);
+    if result.auth_mode == AuthMode::None {
+        eprintln!(
+            "\nWARNING: No authentication is configured (authentication.mode = \"none\").\n  \
+             It is recommended to initialize with password authentication:\n    \
+             micro-otter init --password \"<strong-password>\"\n"
+        );
+    }
     Ok(())
 }
 

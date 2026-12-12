@@ -313,7 +313,8 @@ impl Config {
             "SECURITY WARNING: OTserver Micro-Otter is running in LOW-SECURITY MODE \
              (authentication.mode = \"none\"). Any client within allowed_networks ({}) \
              that supports PQ-TLS can read endpoint inventory without authentication. \
-             Configure authentication.mode = \"password\" or \"mtls_pq\" and restrict \
+             Run 'micro-otter init --password \"<strong-password>\"' or configure \
+             authentication.mode = \"password\" or \"mtls_pq\" and restrict \
              server.allowed_networks for production deployments.",
             self.server.allowed_networks.join(", ")
         ))

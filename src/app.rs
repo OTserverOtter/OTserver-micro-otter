@@ -23,7 +23,7 @@ use crate::cache::InventoryCache;
 use crate::collect::CollectError;
 use crate::collectors::build_collectors;
 use crate::config::{
-    Config, ConfigError, PathScope, ResolvedPaths, load_or_create_agent_id, user_data_dir,
+    AuthMode, Config, ConfigError, PathScope, ResolvedPaths, load_or_create_agent_id, user_data_dir,
 };
 use crate::inventory::{AgentInfo, InventoryDocument, InventorySection};
 use crate::overrides::{OverrideEngine, OverrideError};
@@ -97,7 +97,32 @@ pub fn agent_id_path(data_dir: &Path) -> PathBuf {
     data_dir.join("agent-id")
 }
 
-/// Result of [`init_installation`].
+/// Security mode configuration applied during [`init_installation_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum InitSecurity {
+    /// Leave existing config authentication untouched (or default `none` for a new config).
+    #[default]
+    KeepOrNone,
+    /// Explicitly configure `authentication.mode = "none"`.
+    None,
+    /// Configure HTTP Basic password authentication over PQ-TLS.
+    /// Writes the password to `password_file` (defaulting to `<data_dir>/password`, mode `0600`).
+    Password {
+        password: String,
+        username: Option<String>,
+        password_file: Option<PathBuf>,
+    },
+    /// Configure mutual PQ-TLS (`mtls_pq`) using the given client CA PEM file path.
+    MtlsPq { client_ca_file: PathBuf },
+}
+
+/// Options for [`init_installation_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InitOptions {
+    pub security: InitSecurity,
+}
+
+/// Result of [`init_installation`] and [`init_installation_with_options`].
 #[derive(Debug, Clone)]
 pub struct InitResult {
     pub config_path: PathBuf,
@@ -105,6 +130,26 @@ pub struct InitResult {
     pub data_dir: PathBuf,
     pub agent_id: Uuid,
     pub certificate: CertificateInfo,
+    pub auth_mode: AuthMode,
+    pub password_file: Option<PathBuf>,
+}
+
+/// Persists a [`Config`] to `config_path` as pretty-printed JSON.
+pub fn write_config_file(config_path: &Path, config: &Config) -> Result<(), AppError> {
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| AppError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let serialized = serde_json::to_string_pretty(config)?;
+    fs::write(config_path, format!("{serialized}\n")).map_err(|source| AppError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
 }
 
 /// Loads an existing JSON configuration file or initializes a default one when
@@ -141,10 +186,73 @@ pub fn load_or_init_config(
 /// Initializes default configuration (if absent), persistent agent UUID, and managed
 /// self-signed ML-DSA-65 TLS certificate.
 pub fn init_installation(paths: &ResolvedPaths) -> Result<InitResult, AppError> {
+    init_installation_with_options(paths, &InitOptions::default())
+}
+
+/// Initializes default configuration (if absent), optionally applies security settings
+/// (such as password authentication or mutual PQ-TLS), creates the persistent agent UUID,
+/// and generates/loads the managed self-signed ML-DSA-65 TLS certificate.
+pub fn init_installation_with_options(
+    paths: &ResolvedPaths,
+    options: &InitOptions,
+) -> Result<InitResult, AppError> {
     let config_path = &paths.config_path;
     let data_dir = &paths.data_dir;
 
-    let (config, config_existed) = load_or_init_config(config_path, true)?;
+    let (mut config, config_existed) = load_or_init_config(config_path, true)?;
+    let mut config_modified = false;
+
+    match &options.security {
+        InitSecurity::KeepOrNone => {}
+        InitSecurity::None => {
+            config.authentication.mode = AuthMode::None;
+            config.authentication.password_file = None;
+            config_modified = true;
+        }
+        InitSecurity::Password {
+            password,
+            username,
+            password_file,
+        } => {
+            if password.trim().is_empty() {
+                return Err(AppError::InvalidState(
+                    "password must not be empty".to_string(),
+                ));
+            }
+            let pw_path = password_file
+                .clone()
+                .unwrap_or_else(|| data_dir.join("password"));
+            write_password_file(&pw_path, password)?;
+            config.authentication.mode = AuthMode::Password;
+            config.authentication.password_file = Some(pw_path);
+            if let Some(user) = username {
+                let trimmed = user.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::InvalidState(
+                        "username must not be empty".to_string(),
+                    ));
+                }
+                config.authentication.username = trimmed.to_string();
+            }
+            config_modified = true;
+        }
+        InitSecurity::MtlsPq { client_ca_file } => {
+            if client_ca_file.as_os_str().is_empty() {
+                return Err(AppError::InvalidState(
+                    "client_ca_file must not be empty".to_string(),
+                ));
+            }
+            config.authentication.mode = AuthMode::MtlsPq;
+            config.tls.client_ca_file = Some(client_ca_file.clone());
+            config_modified = true;
+        }
+    }
+
+    if config_modified {
+        config.validate()?;
+        write_config_file(config_path, &config)?;
+    }
+
     let agent_id = load_or_create_agent_id(&agent_id_path(data_dir))?;
     let cert_material =
         load_or_generate_server_cert(&config.tls, data_dir, &config.server.listen_addresses)?;
@@ -155,6 +263,8 @@ pub fn init_installation(paths: &ResolvedPaths) -> Result<InitResult, AppError> 
         data_dir: data_dir.clone(),
         agent_id,
         certificate: cert_material.info,
+        auth_mode: config.authentication.mode,
+        password_file: config.authentication.password_file.clone(),
     })
 }
 
@@ -418,7 +528,7 @@ pub fn run_doctor(config_path: &Path, data_dir: &Path) -> DoctorReport {
         checks.push(DoctorCheck {
             status: DoctorCheckStatus::Warn,
             category: "Security mode".to_string(),
-            message: "LOW-SECURITY MODE (authentication.mode = \"none\")".to_string(),
+            message: "LOW-SECURITY MODE (authentication.mode = \"none\"); recommend running 'micro-otter init --password \"<strong-password>\"'".to_string(),
         });
     } else {
         checks.push(DoctorCheck {
@@ -751,4 +861,92 @@ pub async fn start_agent_with_port_override(
         server_handle,
         scheduler_handle,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::resolve_init_paths;
+
+    #[test]
+    fn init_with_password_sets_auth_mode_and_writes_password_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_init_paths(
+            false,
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("data")),
+        );
+        let result = init_installation_with_options(
+            &paths,
+            &InitOptions {
+                security: InitSecurity::Password {
+                    password: "super-secret-test-password".to_string(),
+                    username: Some("scanner".to_string()),
+                    password_file: None,
+                },
+            },
+        )
+        .expect("init with password should succeed");
+
+        assert_eq!(result.auth_mode, AuthMode::Password);
+        let pw_file = result.password_file.expect("password file path");
+        assert!(pw_file.exists());
+        assert_eq!(
+            fs::read_to_string(&pw_file).unwrap().trim(),
+            "super-secret-test-password"
+        );
+
+        let validated = validate_config_file(&result.config_path).expect("valid config");
+        assert_eq!(validated.authentication.mode, AuthMode::Password);
+        assert_eq!(validated.authentication.username, "scanner");
+        assert_eq!(validated.authentication.password_file, Some(pw_file));
+    }
+
+    #[test]
+    fn init_with_empty_password_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_init_paths(
+            false,
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("data")),
+        );
+        let err = init_installation_with_options(
+            &paths,
+            &InitOptions {
+                security: InitSecurity::Password {
+                    password: "   ".to_string(),
+                    username: None,
+                    password_file: None,
+                },
+            },
+        )
+        .expect_err("empty password must fail");
+        assert!(err.to_string().contains("password must not be empty"));
+    }
+
+    #[test]
+    fn init_without_security_reports_none_and_doctor_recommends_password() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = resolve_init_paths(
+            false,
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("data")),
+        );
+        let result = init_installation(&paths).expect("default init");
+        assert_eq!(result.auth_mode, AuthMode::None);
+        assert!(result.password_file.is_none());
+
+        let report = run_doctor(&result.config_path, &result.data_dir);
+        let sec = report
+            .checks
+            .iter()
+            .find(|c| c.category == "Security mode")
+            .expect("security mode check");
+        assert_eq!(sec.status, DoctorCheckStatus::Warn);
+        assert!(sec.message.contains("micro-otter init --password"));
+
+        let cfg = Config::from_file(&result.config_path).unwrap();
+        let warning = cfg.low_security_warning_message().expect("warning");
+        assert!(warning.contains("micro-otter init --password"));
+    }
 }

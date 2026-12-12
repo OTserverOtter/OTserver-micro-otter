@@ -168,6 +168,56 @@ fn cli_init_validate_doctor_and_certificate_lifecycle() {
 }
 
 #[test]
+fn cli_init_with_password_and_low_security_recommendation() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+
+    // Without --password, init warns and recommends --password
+    let no_pw_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+        ])
+        .output()
+        .unwrap();
+    assert!(no_pw_out.status.success());
+    let no_pw_stderr = String::from_utf8_lossy(&no_pw_out.stderr);
+    assert!(no_pw_stderr.contains("micro-otter init --password"));
+
+    // With --password, init configures password auth, writes password file, and does not warn
+    let secret = "my-strong-init-password-123";
+    let pw_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+            "--password",
+            secret,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pw_out.status.success(),
+        "init --password failed: {}",
+        String::from_utf8_lossy(&pw_out.stderr)
+    );
+    let pw_stdout = String::from_utf8_lossy(&pw_out.stdout);
+    let pw_stderr = String::from_utf8_lossy(&pw_out.stderr);
+    assert!(pw_stdout.contains("auth_mode:   Password"));
+    assert!(!pw_stdout.contains(secret), "password must never be echoed");
+    assert!(!pw_stderr.contains("WARNING:"));
+
+    let pw_file = data_dir.join("password");
+    assert_eq!(fs::read_to_string(&pw_file).unwrap().trim(), secret);
+}
+
+#[test]
 fn cli_generate_password_stdout_and_file_permissions() {
     // Stdout mode
     let out = micro_otter_bin().arg("generate-password").output().unwrap();
