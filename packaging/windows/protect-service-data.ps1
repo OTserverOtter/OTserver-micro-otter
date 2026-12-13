@@ -1,47 +1,37 @@
-$ErrorActionPreference = "Stop"
-$root = $env:MICRO_OTTER_INSTALL_DATA_DIR
-$config = $env:MICRO_OTTER_INSTALL_CONFIG
-$defaultDir = Join-Path $env:ProgramData "Micro-Otter"
-$system = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-18")
-$admins = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]::new($identity)
-$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+param(
+    [string]$DataDirectory = $env:MICRO_OTTER_INSTALL_DATA_DIR,
+    [string]$Config = $env:MICRO_OTTER_INSTALL_CONFIG,
+    [string]$InitialConfig,
+    [switch]$CheckOnly = ($env:MICRO_OTTER_CHECK_SERVICE_DATA -eq '1')
+)
 
-function Assert-ProtectedItem([string]$path, [bool]$directory) {
-    $item = Get-Item -LiteralPath $path -Force
-    if ($item.PSIsContainer -ne $directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Unexpected file type at '$path'."
-    }
-    $acl = Get-Acl -LiteralPath $path
-    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-    if ($owner -ne $system -and $owner -ne $admins -and (-not $isAdmin -or $owner -ne $identity.User)) {
-        throw "Expected SYSTEM or Administrators to own '$path'."
-    }
-    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-        if ($rule.AccessControlType -eq "Allow" -and
-            $rule.IdentityReference -ne $system -and $rule.IdentityReference -ne $admins) {
-            throw "Unexpected access rule on '$path'."
-        }
-    }
+$ErrorActionPreference = 'Stop'
+if ($PSScriptRoot) { . (Join-Path $PSScriptRoot 'protect-service-paths.ps1') }
+$root = (Get-LocalServicePath $DataDirectory).TrimEnd('\')
+if ($root.Length -le 2) { throw 'Service data needs its own directory.' }
+$Config = Get-LocalServicePath $Config
+$defaultDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Micro-Otter'
+
+Assert-ProtectedDirectoryChain ([IO.Directory]::GetParent($root).FullName) -AllowCreateChildren
+if (-not $CheckOnly -and $root -eq $defaultDir -and -not [IO.Directory]::Exists($root)) {
+    New-ProtectedDirectory $root
+}
+Assert-ProtectedPath $root $true -1
+
+$configParent = [IO.Path]::GetDirectoryName($Config)
+Assert-ProtectedDirectoryChain $configParent -AllowCreateChildren
+Assert-ProtectedPath $configParent $true -1
+Assert-ProtectedPath $Config $false -1 -Optional:(-not $CheckOnly)
+
+foreach ($dir in @('tls', 'secrets')) {
+    Assert-ProtectedPath (Join-Path $root $dir) $true -1 -Optional
+}
+foreach ($file in @('password', 'agent-id', 'tls\server.key.pem', 'tls\server.crt.pem')) {
+    Assert-ProtectedPath (Join-Path $root $file) $false -1 -Optional
 }
 
-if ($root -eq $defaultDir -and -not (Test-Path -LiteralPath $root)) {
-    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-    [IO.Directory]::CreateDirectory($root, $acl) | Out-Null
-}
-Assert-ProtectedItem $root $true
-Assert-ProtectedItem (Split-Path -LiteralPath $config) $true
-foreach ($dir in @("tls", "secrets")) {
-    $path = Join-Path $root $dir
-    if (Test-Path -LiteralPath $path) {
-        Assert-ProtectedItem $path $true
-    }
-}
-foreach ($file in @($config, (Join-Path $root "password"), (Join-Path $root "agent-id"),
-                    (Join-Path $root "tls\server.key.pem"), (Join-Path $root "tls\server.crt.pem"))) {
-    if (Test-Path -LiteralPath $file) {
-        Assert-ProtectedItem $file $false
-    }
+if (-not $CheckOnly -and $InitialConfig -and [IO.File]::Exists($InitialConfig) -and
+    -not [IO.File]::Exists($Config)) {
+    Copy-ProtectedFile $InitialConfig $Config
+    Assert-ProtectedPath $Config $false -1
 }

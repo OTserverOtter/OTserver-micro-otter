@@ -64,11 +64,13 @@ fn service_main(_: Vec<OsString>) {
         )?;
         let runtime = runtime()?;
         let result = runtime.block_on(async {
-            Config::from_file(&paths.config_path).map_err(|e| e.to_string())?;
-            let agent = timeout(Duration::from_secs(20), start_agent(paths))
-                .await
-                .map_err(|_| "service startup timed out".to_string())?
-                .map_err(|e| e.to_string())?;
+            let agent = timeout(Duration::from_secs(20), async {
+                check_service_data(paths, true).await?;
+                Config::from_file(&paths.config_path).map_err(|e| e.to_string())?;
+                start_agent(paths).await.map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|_| "service startup timed out".to_string())??;
             super::warn_if_unauthenticated(&agent);
             report(status, ServiceState::Running, Duration::ZERO, 0)?;
 
@@ -153,6 +155,7 @@ pub async fn install(
     protect_service_data(paths).await?;
     let options = init_options(&paths.config_path, password)?;
     init_installation_with_options(paths, &options).map_err(|e| e.to_string())?;
+    check_service_data(paths, true).await?;
     let executable_path = install_service_binary().await?;
     let info = ServiceInfo {
         name: name.into(),
@@ -206,14 +209,22 @@ pub async fn install(
 }
 
 pub async fn protect_service_data(paths: &ResolvedPaths) -> Result<(), String> {
+    check_service_data(paths, false).await
+}
+
+async fn check_service_data(paths: &ResolvedPaths, check_only: bool) -> Result<(), String> {
     let mut command = install_script(include_str!(
         "../packaging/windows/protect-service-data.ps1"
     ))?;
     command
         .env("MICRO_OTTER_INSTALL_DATA_DIR", &paths.data_dir)
-        .env("MICRO_OTTER_INSTALL_CONFIG", &paths.config_path);
+        .env("MICRO_OTTER_INSTALL_CONFIG", &paths.config_path)
+        .env(
+            "MICRO_OTTER_CHECK_SERVICE_DATA",
+            if check_only { "1" } else { "0" },
+        );
     if !run_install_script(command).await? {
-        return Err("service data and configuration must be accessible only to SYSTEM and Administrators; use the elevated install-service.ps1 script".into());
+        return Err("Windows service config and data require private directories and ordinary local paths with protected parents".into());
     }
     Ok(())
 }
@@ -238,8 +249,10 @@ fn install_script(script: &str) -> Result<tokio::process::Command, String> {
     let system_root = std::env::var_os("SystemRoot").ok_or("Windows SystemRoot is not set")?;
     let powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0");
     let mut command = tokio::process::Command::new(powershell.join("powershell.exe"));
+    let path_checks = include_str!("../packaging/windows/protect-service-paths.ps1");
     command
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("{path_checks}\n& {{\n{script}\n}}"))
         .env("PSModulePath", powershell.join("Modules"))
         .current_dir(&powershell)
         .stdin(Stdio::null())

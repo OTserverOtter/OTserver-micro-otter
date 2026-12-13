@@ -25,6 +25,9 @@ Both the PowerShell wrapper and direct `micro-otter.exe install` copy the execut
 `%ProgramFiles%\Micro-Otter` before registering it with the Service Control Manager. Setup rejects
 redirected or user-writable executable paths. The default configuration and data paths are under
 `%ProgramData%\Micro-Otter`.
+Installation and service startup reject reparse points or replaceable ancestors in config and data
+paths. Custom data and config directories must be pre-created with private permissions for trusted
+system principals.
 
 Optional parameters:
 - `-BinaryPath <path>`: Path to `micro-otter.exe`
@@ -89,6 +92,10 @@ In unattended deployments, use `init --password-stdin` or `init --non-interactiv
 the service. Reapply the desired startup type and start the service after an MSI upgrade.
 
 ### Verify the service
+
+Run `.\packaging\windows\test-service-paths.ps1` in elevated Windows PowerShell to check the stock
+ProgramData path, a custom path with a create-only ancestor, an ancestor granting child deletion,
+and a junction. The test uses a disposable directory and does not register a service.
 
 On a Windows test host, run the direct installer from a temporary directory, then use
 `sc.exe qc MicroOtter` to check that `BINARY_PATH_NAME` points to the Program Files copy. Check
