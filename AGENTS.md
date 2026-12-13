@@ -72,3 +72,16 @@ OTserver Micro-Otter is a standalone, read-only, post-quantum HTTPS endpoint inv
   cargo clippy --offline --all-targets -- -D warnings
   cargo test --offline --lib
   ```
+
+---
+
+## 5. Release & GitHub Actions Guardrails
+
+- **Keep `Cargo.toml`, `Cargo.lock`, and git tags strictly synchronized**:
+  - `.github/workflows/release.yml` enforces that the pushed tag (`vX.Y.Z`) exactly matches `Cargo.toml` `package.version` (`X.Y.Z`) and executes all checks and builds with `--locked`.
+  - Whenever bumping `package.version`, update `Cargo.lock` in the same commit and verify with `cargo clippy --locked --offline --all-targets -- -D warnings` before tagging.
+- **`rust-musl-cross` toolchain reinstall**:
+  - `ghcr.io/rust-cross/rust-musl-cross:*` containers strip `share/doc` (e.g., `share/doc/clippy/README.md`) from the pre-installed `stable` toolchain, causing in-place `rustup toolchain install stable` upgrades to fail when uninstalling `clippy-preview`.
+  - Preserve the `rm -rf "$(rustup show home)/toolchains/stable-"*` step before `rustup toolchain install stable --profile minimal --no-self-update` in `.github/workflows/release.yml`.
+- **Dry-run before tagging**:
+  - Validate release workflow or cross-compilation changes using `gh workflow run release.yml --ref main` (`workflow_dispatch`) to verify all four targets (`linux-x86_64`, `linux-arm64`, `linux-armv7`, `windows-x86_64`) and `SHA256SUMS.txt` before pushing a `vX.Y.Z` tag.
