@@ -93,10 +93,21 @@ impl OverrideEngine {
         cache: &mut SourceValueCache,
         now: DateTime<Utc>,
     ) -> Result<AssembledInventory, OverrideError> {
-        // Step 1: Take normalized collected sections as a JSON Value
         let mut normalized = base_document.clone();
         normalized.normalize();
-        let mut doc = serde_json::to_value(&normalized)?;
+        self.assemble_normalized(&normalized, config, cache, now)
+            .await
+    }
+
+    pub(crate) async fn assemble_normalized(
+        &self,
+        base_document: &InventoryDocument,
+        config: &Config,
+        cache: &mut SourceValueCache,
+        now: DateTime<Utc>,
+    ) -> Result<AssembledInventory, OverrideError> {
+        // Step 1: Take normalized collected sections as a JSON Value
+        let mut doc = serde_json::to_value(base_document)?;
         let mut override_errors: BTreeMap<String, String> = BTreeMap::new();
         let mut applied_overrides: BTreeMap<String, OverrideRecord> = BTreeMap::new();
 

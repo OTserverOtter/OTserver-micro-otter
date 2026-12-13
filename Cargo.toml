@@ -136,7 +136,7 @@ http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", optional = true }
 hyper-util = { version = "0.1", optional = true }
 ipnet = { version = "2", features = ["serde"], optional = true }
-jsonschema = { version = "0.29", default-features = false, optional = true }
+jsonschema = { version = "0.58.6", default-features = false, optional = true }
 rand = { version = "0.8", optional = true }
 rpassword = { version = "7.5", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
@@ -171,6 +171,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true

@@ -528,7 +528,7 @@ pub struct SoftwareRecord {
 
 /// Deterministically sorts software records.
 pub fn sort_software_records(records: &mut [SoftwareRecord]) {
-    records.sort_by(|a, b| {
+    let order = |a: &SoftwareRecord, b: &SoftwareRecord| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.version.cmp(&b.version))
@@ -537,7 +537,10 @@ pub fn sort_software_records(records: &mut [SoftwareRecord]) {
             .then_with(|| a.architecture.cmp(&b.architecture))
             .then_with(|| a.vendor.cmp(&b.vendor))
             .then_with(|| a.scope.cmp(&b.scope))
-    });
+    };
+    if !records.is_sorted_by(|a, b| !order(a, b).is_gt()) {
+        records.sort_by(order);
+    }
 }
 
 /// Security posture inventory section (disabled by default).
@@ -756,26 +759,7 @@ impl RootIdentification {
     }
 }
 
-/// Recursively canonicalizes JSON object key ordering inside `serde_json::Value`
-/// (rebuilds objects via `BTreeMap` so serialization order is deterministic).
+/// Recursively canonicalizes JSON object key ordering for deterministic serialization.
 pub fn canonicalize_json_value(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut sorted: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-            let old = std::mem::take(map);
-            for (k, mut v) in old {
-                canonicalize_json_value(&mut v);
-                sorted.insert(k, v);
-            }
-            for (k, v) in sorted {
-                map.insert(k, v);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                canonicalize_json_value(item);
-            }
-        }
-        _ => {}
-    }
+    value.sort_all_objects();
 }

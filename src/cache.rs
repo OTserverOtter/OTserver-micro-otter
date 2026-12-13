@@ -10,7 +10,8 @@ use std::sync::Arc;
 #[cfg(feature = "server")]
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use serde_json::{Map, Value};
+use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
@@ -18,10 +19,9 @@ use tracing::warn;
 use crate::collectors::{CollectorOutput, CollectorPayload, sanitize_error_message};
 use crate::config::Config;
 use crate::inventory::{
-    AgentInfo, CollectorState, CollectorStatusDetail, HardwareInfo, INVENTORY_SCHEMA_NAME,
-    INVENTORY_SCHEMA_VERSION, IdentityInfo, InventoryDocument, InventorySection, NetworkInfo,
-    OsInfo, RootIdentification, SecurityInfo, SoftwareRecord, StatusResponse,
-    canonicalize_json_value,
+    AgentInfo, CollectorState, CollectorStatusDetail, INVENTORY_SCHEMA_NAME,
+    INVENTORY_SCHEMA_VERSION, InventoryDocument, InventorySection, RootIdentification,
+    StatusResponse, canonicalize_json_value,
 };
 use crate::overrides::{OverrideEngine, SourceValueCache};
 
@@ -169,21 +169,16 @@ impl InventorySnapshot {
 
     /// Renders `GET /api/v1/all?include=...` containing envelope fields plus requested fields.
     pub fn render_included(&self, fields: &[IncludeField]) -> RenderedResponse {
-        let mut projected = Map::new();
-        copy_envelope(&self.document, &mut projected);
+        let mut projected = envelope(&self.document);
 
-        if let Some(src_obj) = self.document.as_object() {
-            for &field in fields {
-                let key = field.as_str();
-                if let Some(val) = src_obj.get(key) {
-                    projected.insert(key.to_string(), val.clone());
-                }
+        for &field in fields {
+            let key = field.as_str();
+            if let Some(value) = self.document.get(key) {
+                projected.insert(key, value);
             }
         }
 
-        let mut val = Value::Object(projected);
-        canonicalize_json_value(&mut val);
-        render_value(&val)
+        render_value(&projected)
     }
 
     /// Renders `GET /api/v1/all?include=...` as an owned [`RenderedPayload`].
@@ -255,55 +250,55 @@ fn build_section_responses(document: &Value) -> BTreeMap<InventorySection, Rende
 }
 
 fn render_section_value(document: &Value, section: InventorySection) -> RenderedResponse {
-    let mut projected = Map::new();
-    copy_envelope(document, &mut projected);
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Field<'a> {
+        Value(&'a Value),
+        Object(BTreeMap<&'a str, &'a Value>),
+    }
 
+    let mut projected: BTreeMap<_, _> = envelope(document)
+        .into_iter()
+        .map(|(key, value)| (key, Field::Value(value)))
+        .collect();
     let key = section.as_str();
     if let Some(src_obj) = document.as_object() {
-        if let Some(sec_val) = src_obj.get(key) {
-            projected.insert(key.to_string(), sec_val.clone());
+        if let Some(value) = src_obj.get(key) {
+            projected.insert(key, Field::Value(value));
         }
 
         // Include matching section status
         if let Some(status_obj) = src_obj.get("status").and_then(Value::as_object)
             && let Some(sec_status) = status_obj.get(key)
         {
-            let mut filtered_status = Map::new();
-            filtered_status.insert(key.to_string(), sec_status.clone());
-            projected.insert("status".to_string(), Value::Object(filtered_status));
+            projected.insert("status", Field::Object(BTreeMap::from([(key, sec_status)])));
         }
 
         // Include matching overrides provenance for this section
         if let Some(overrides_obj) = src_obj.get("overrides").and_then(Value::as_object) {
             let prefix = format!("{key}.");
-            let mut filtered_overrides = Map::new();
-            for (path, rec) in overrides_obj {
-                if path == key || path.starts_with(&prefix) {
-                    filtered_overrides.insert(path.clone(), rec.clone());
-                }
-            }
+            let filtered_overrides: BTreeMap<_, _> = overrides_obj
+                .iter()
+                .filter(|(path, _)| path.as_str() == key || path.starts_with(&prefix))
+                .map(|(path, rec)| (path.as_str(), rec))
+                .collect();
             if !filtered_overrides.is_empty() {
-                projected.insert("overrides".to_string(), Value::Object(filtered_overrides));
+                projected.insert("overrides", Field::Object(filtered_overrides));
             }
         }
     }
 
-    let mut val = Value::Object(projected);
-    canonicalize_json_value(&mut val);
-    render_value(&val)
+    render_value(&projected)
 }
 
-fn copy_envelope(src: &Value, dst: &mut Map<String, Value>) {
-    if let Some(obj) = src.as_object() {
-        for key in ["schema", "schema_version", "agent"] {
-            if let Some(v) = obj.get(key) {
-                dst.insert(key.to_string(), v.clone());
-            }
-        }
-    }
+fn envelope(document: &Value) -> BTreeMap<&str, &Value> {
+    ["agent", "schema", "schema_version"]
+        .into_iter()
+        .filter_map(|key| document.get(key).map(|value| (key, value)))
+        .collect()
 }
 
-fn render_value(value: &Value) -> RenderedResponse {
+fn render_value(value: &impl Serialize) -> RenderedResponse {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let etag = compute_etag(&bytes);
     RenderedResponse { bytes, etag }
@@ -311,16 +306,10 @@ fn render_value(value: &Value) -> RenderedResponse {
 
 /// Internal mutable state guarded by a writer mutex.
 struct CacheState {
-    agent: AgentInfo,
+    document: InventoryDocument,
     started_at: DateTime<Utc>,
     revision: u64,
     last_all_etag: String,
-    identity: Option<IdentityInfo>,
-    hardware: Option<HardwareInfo>,
-    os: Option<OsInfo>,
-    network: Option<NetworkInfo>,
-    software: Option<Vec<SoftwareRecord>>,
-    security: Option<SecurityInfo>,
     collectors: BTreeMap<InventorySection, CollectorStatusDetail>,
     source_cache: SourceValueCache,
 }
@@ -352,17 +341,17 @@ impl CacheState {
             },
         );
 
+        let mut document = InventoryDocument::new(agent);
+        document.status.extend(
+            collectors
+                .iter()
+                .map(|(&section, detail)| (section, detail.state)),
+        );
         Self {
-            agent,
+            document,
             started_at,
             revision: 0,
             last_all_etag: String::new(),
-            identity: None,
-            hardware: None,
-            os: None,
-            network: None,
-            software: None,
-            security: None,
             collectors,
             source_cache: SourceValueCache::default(),
         }
@@ -370,40 +359,32 @@ impl CacheState {
 
     fn has_valid_data(&self, section: InventorySection) -> bool {
         match section {
-            InventorySection::Identity => self.identity.is_some(),
-            InventorySection::Hardware => self.hardware.is_some(),
-            InventorySection::Os => self.os.is_some(),
-            InventorySection::Network => self.network.is_some(),
-            InventorySection::Software => self.software.is_some(),
-            InventorySection::Security => self.security.is_some(),
+            InventorySection::Identity => self.document.identity.is_some(),
+            InventorySection::Hardware => self.document.hardware.is_some(),
+            InventorySection::Os => self.document.os.is_some(),
+            InventorySection::Network => self.document.network.is_some(),
+            InventorySection::Software => self.document.software.is_some(),
+            InventorySection::Security => self.document.security.is_some(),
             InventorySection::Custom => !self.source_cache.custom.is_empty(),
         }
     }
 
     fn apply_payload(&mut self, payload: CollectorPayload) {
         match payload {
-            CollectorPayload::Identity(v) => self.identity = Some(v),
-            CollectorPayload::Hardware(v) => self.hardware = Some(v),
-            CollectorPayload::Os(v) => self.os = Some(v),
-            CollectorPayload::Network(v) => self.network = Some(v),
-            CollectorPayload::Software(v) => self.software = Some(v),
-            CollectorPayload::Security(v) => self.security = Some(v),
+            CollectorPayload::Identity(v) => self.document.identity = Some(v),
+            CollectorPayload::Hardware(v) => self.document.hardware = Some(v),
+            CollectorPayload::Os(v) => self.document.os = Some(v),
+            CollectorPayload::Network(v) => self.document.network = Some(v),
+            CollectorPayload::Software(v) => self.document.software = Some(v),
+            CollectorPayload::Security(v) => self.document.security = Some(v),
         }
     }
 
-    fn build_base_document(&self) -> InventoryDocument {
-        let mut doc = InventoryDocument::new(self.agent.clone());
-        doc.identity = self.identity.clone();
-        doc.hardware = self.hardware.clone();
-        doc.os = self.os.clone();
-        doc.network = self.network.clone();
-        doc.software = self.software.clone();
-        doc.security = self.security.clone();
+    fn normalize_document(&mut self) {
         for (&section, detail) in &self.collectors {
-            doc.status.insert(section, detail.state);
+            self.document.status.insert(section, detail.state);
         }
-        doc.normalize();
-        doc
+        self.document.normalize();
     }
 }
 
@@ -425,8 +406,7 @@ impl InventoryCache {
     ) -> Self {
         let started_at = Utc::now();
         let state = CacheState::new(agent.clone(), &config, started_at);
-        let initial_doc = state.build_base_document();
-        let mut initial_val = serde_json::to_value(&initial_doc).unwrap_or(Value::Null);
+        let mut initial_val = serde_json::to_value(&state.document).unwrap_or(Value::Null);
         canonicalize_json_value(&mut initial_val);
         let all_rendered = render_value(&initial_val);
 
@@ -567,10 +547,10 @@ impl InventoryCache {
     }
 
     async fn rebuild_and_publish(&self, state: &mut CacheState, now: DateTime<Utc>) {
-        let base_doc = state.build_base_document();
+        state.normalize_document();
         let assembled = match self
             .override_engine
-            .assemble(&base_doc, &self.config, &mut state.source_cache, now)
+            .assemble_normalized(&state.document, &self.config, &mut state.source_cache, now)
             .await
         {
             Ok(a) => a,
@@ -605,7 +585,7 @@ impl InventoryCache {
         let status_response = StatusResponse {
             schema: INVENTORY_SCHEMA_NAME.to_string(),
             schema_version: INVENTORY_SCHEMA_VERSION,
-            agent: state.agent.clone(),
+            agent: state.document.agent.clone(),
             revision: state.revision,
             etag: all_rendered.etag.clone(),
             started_at: state.started_at,
@@ -615,7 +595,8 @@ impl InventoryCache {
         let status_rendered =
             render_value(&serde_json::to_value(&status_response).unwrap_or(Value::Null));
         let root_rendered = render_value(
-            &serde_json::to_value(RootIdentification::new(&state.agent)).unwrap_or(Value::Null),
+            &serde_json::to_value(RootIdentification::new(&state.document.agent))
+                .unwrap_or(Value::Null),
         );
 
         let section_responses = build_section_responses(&assembled.document_value);
@@ -642,6 +623,7 @@ impl InventoryCache {
 mod tests {
     use super::*;
     use crate::config::CommandsConfig;
+    use crate::inventory::{IdentityInfo, SoftwareRecord};
     use crate::sources::SourceEvaluator;
     use uuid::Uuid;
 
@@ -783,5 +765,28 @@ mod tests {
         assert_eq!(sec_val["identity"]["hostname"], "otter-node-1");
         assert_eq!(sec_val["status"]["identity"], "ok");
         assert!(parse_include_param("unknown_section").is_err());
+    }
+
+    #[test]
+    fn section_bytes_keep_canonical_order_and_only_matching_provenance() {
+        let mut document = serde_json::json!({
+            "schema": INVENTORY_SCHEMA_NAME,
+            "identity": {"manufacturer": "OT", "hostname": "otter"},
+            "overrides": {
+                "software": {"source": "static"},
+                "identity.manufacturer": {"source": "file"},
+                "identity": {"source": "static"},
+            },
+            "status": {"software": "ok", "identity": "ok"},
+        });
+        canonicalize_json_value(&mut document);
+        let response = render_section_value(&document, InventorySection::Identity);
+        let expected = concat!(
+            r#"{"identity":{"hostname":"otter","manufacturer":"OT"},"overrides":"#,
+            r#"{"identity":{"source":"static"},"identity.manufacturer":{"source":"file"}},"#,
+            r#""schema":"micro-otter.inventory","status":{"identity":"ok"}}"#,
+        );
+        assert_eq!(response.bytes, expected.as_bytes());
+        assert_eq!(response.etag, compute_etag(expected.as_bytes()));
     }
 }
