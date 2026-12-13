@@ -105,11 +105,14 @@ impl Config {
 
     /// Loads, parses, and validates a configuration JSON file from disk (fail-closed).
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        Self::from_json_str(&Self::read_file(path)?)
+    }
+
+    pub(crate) fn read_file(path: &Path) -> Result<String, ConfigError> {
+        std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
-        })?;
-        Self::from_json_str(&raw)
+        })
     }
 
     /// Performs strict, fail-closed validation of all configuration fields.

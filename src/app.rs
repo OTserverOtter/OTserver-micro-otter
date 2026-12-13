@@ -701,6 +701,26 @@ impl RunningAgent {
     }
 }
 
+/// Validated on-disk configuration for a single startup attempt.
+pub struct StartupConfig {
+    contents: String,
+    config: Config,
+}
+
+impl StartupConfig {
+    /// Reads an existing config once, retaining the exact bytes for the startup check.
+    pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let contents = Config::read_file(path)?;
+        let config = Config::from_json_str(&contents)?;
+        Ok(Self { contents, config })
+    }
+
+    /// Settings for any platform-specific checks before starting the agent.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+}
+
 /// Wires configuration, persistent UUID, ML-DSA-65 TLS, collectors, background scheduler,
 /// atomic cache, and PQ-TLS [`HttpsServer`], returning a [`RunningAgent`] handle.
 pub async fn start_agent(paths: &ResolvedPaths) -> Result<RunningAgent, AppError> {
@@ -713,33 +733,24 @@ pub async fn start_agent_with_port_override(
     paths: &ResolvedPaths,
     port_override: Option<u16>,
 ) -> Result<RunningAgent, AppError> {
-    let config_path = &paths.config_path;
+    let snapshot = StartupConfig::from_file(&paths.config_path)?;
+    start_agent_with_config(paths, snapshot, port_override).await
+}
 
-    // 1. Load or initialize configuration
-    let config = if config_path.exists() {
-        Config::from_file(config_path)?
-    } else {
-        match load_or_init_config(config_path, true) {
-            Ok((cfg, _)) => {
-                info!(path = %config_path.display(), "initialized default configuration");
-                cfg
-            }
-            Err(err) => {
-                warn!(
-                    path = %config_path.display(),
-                    error = %err,
-                    "config file not found and could not be created; starting with built-in defaults"
-                );
-                Config::default()
-            }
-        }
-    };
+/// Starts from the supplied snapshot after confirming that its config file has not changed.
+pub async fn start_agent_with_config(
+    paths: &ResolvedPaths,
+    snapshot: StartupConfig,
+    port_override: Option<u16>,
+) -> Result<RunningAgent, AppError> {
+    if Config::read_file(&paths.config_path)? != snapshot.contents {
+        return Err(AppError::InvalidState(
+            "Configuration changed during startup; restart the agent.".into(),
+        ));
+    }
+    let config = Arc::new(snapshot.config);
 
-    // 2. Strict fail-closed config validation
-    config.validate()?;
-    let config = Arc::new(config);
-
-    // 3. Load or generate persistent installation UUID (with global->user fallback if needed)
+    // Load or generate the persistent installation UUID.
     let mut active_data_dir = paths.data_dir.clone();
     let agent_id = match load_or_create_agent_id(&agent_id_path(&active_data_dir)) {
         Ok(id) => id,
@@ -770,7 +781,7 @@ pub async fn start_agent_with_port_override(
         id: agent_id,
     };
 
-    // 4. Load or generate ML-DSA-65 server certificate (fail closed on explicit invalid cert)
+    // Load or generate the ML-DSA-65 server certificate.
     let cert_material = match load_or_generate_server_cert(
         &config.tls,
         &active_data_dir,
@@ -815,10 +826,10 @@ pub async fn start_agent_with_port_override(
         );
     }
 
-    // 5. Validate mandatory PQ-TLS 1.3 profile early before starting collectors
+    // Validate the PQ-TLS 1.3 profile before starting collectors.
     let _ = build_server_tls_config(&config, &cert_material)?;
 
-    // 6. Initialize override engine, atomic cache, and collectors
+    // Initialize the override engine, cache, and collectors.
     let evaluator = SourceEvaluator::new(config.commands.clone());
     let override_engine = Arc::new(OverrideEngine::new(evaluator)?);
     let cache = Arc::new(InventoryCache::new(
@@ -828,7 +839,7 @@ pub async fn start_agent_with_port_override(
     ));
     let collectors = build_collectors(&config);
 
-    // 7. Start background scheduler with bounded initial collection
+    // Start the scheduler with bounded initial collection.
     let scheduler = InventoryScheduler::new(
         Arc::clone(&config),
         Arc::clone(&cache),
@@ -837,7 +848,7 @@ pub async fn start_agent_with_port_override(
     );
     let scheduler_handle = scheduler.start().await;
 
-    // 8. Bind and start PQ-TLS HTTPS server
+    // Bind and start the PQ-TLS HTTPS server.
     let server = HttpsServer::bind_with_port_override(
         Arc::clone(&config),
         Arc::clone(&cache),
@@ -872,6 +883,68 @@ pub async fn start_agent_with_port_override(
 mod tests {
     use super::*;
     use crate::config::resolve_init_paths;
+
+    #[tokio::test]
+    async fn startup_rejects_replaced_or_missing_config_before_using_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = resolve_init_paths(
+            false,
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("data")),
+        );
+        let mut config = Config::default();
+        config.authentication.mode = AuthMode::Password;
+        config.authentication.password_file = Some(dir.path().join("original-password"));
+        write_config_file(&paths.config_path, &config).unwrap();
+        let snapshot = StartupConfig::from_file(&paths.config_path).unwrap();
+        assert_eq!(snapshot.config(), &config);
+
+        config.authentication.password_file = Some(dir.path().join("unchecked-password"));
+        write_config_file(&paths.config_path, &config).unwrap();
+        assert!(matches!(
+            start_agent_with_config(&paths, snapshot, Some(0)).await,
+            Err(AppError::InvalidState(message)) if message.contains("Configuration changed")
+        ));
+
+        let snapshot = StartupConfig::from_file(&paths.config_path).unwrap();
+        fs::remove_file(&paths.config_path).unwrap();
+        assert!(matches!(
+            start_agent_with_config(&paths, snapshot, Some(0)).await,
+            Err(AppError::Config(ConfigError::Io { source, .. }))
+                if source.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            start_agent_with_port_override(&paths, Some(0)).await,
+            Err(AppError::Config(ConfigError::Io { source, .. }))
+                if source.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(!paths.config_path.exists());
+        assert!(!paths.data_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn startup_accepts_explicit_none_mode_and_preserves_its_ip_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = resolve_init_paths(
+            false,
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("data")),
+        );
+        let mut config = Config::default();
+        config.server.listen_addresses = vec!["127.0.0.1".into()];
+        write_config_file(&paths.config_path, &config).unwrap();
+
+        let agent = start_agent_with_port_override(&paths, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(agent.config().as_ref(), &config);
+        assert_eq!(agent.config().authentication.mode, AuthMode::None);
+        assert_eq!(
+            agent.config().server.allowed_networks,
+            ["0.0.0.0/0", "::/0"]
+        );
+        agent.shutdown().await;
+    }
 
     #[test]
     fn init_with_password_sets_auth_mode_and_writes_password_file() {

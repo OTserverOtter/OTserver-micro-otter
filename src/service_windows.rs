@@ -18,7 +18,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use super::{Config, ResolvedPaths, SetupPassword, init_options, init_tracing, runtime};
-use micro_otter::app::{init_installation_with_options, start_agent};
+use micro_otter::app::{StartupConfig, init_installation_with_options, start_agent_with_config};
 use micro_otter::config::ConfigError;
 
 pub const DEFAULT_NAME: &str = "MicroOtter";
@@ -66,8 +66,12 @@ fn service_main(_: Vec<OsString>) {
         let runtime = runtime()?;
         let result = runtime.block_on(async {
             let agent = timeout(Duration::from_secs(20), async {
-                check_service_data(paths, true).await?;
-                start_agent(paths).await.map_err(|e| e.to_string())
+                let snapshot = check_service_data(paths, true)
+                    .await?
+                    .ok_or("Windows service config is required")?;
+                start_agent_with_config(paths, snapshot, None)
+                    .await
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|_| "service startup timed out".to_string())??;
@@ -209,10 +213,13 @@ pub async fn install(
 }
 
 pub async fn protect_service_data(paths: &ResolvedPaths) -> Result<(), String> {
-    check_service_data(paths, false).await
+    check_service_data(paths, false).await.map(|_| ())
 }
 
-async fn check_service_data(paths: &ResolvedPaths, check_only: bool) -> Result<(), String> {
+async fn check_service_data(
+    paths: &ResolvedPaths,
+    check_only: bool,
+) -> Result<Option<StartupConfig>, String> {
     let mut command = install_script(include_str!(
         "../packaging/windows/protect-service-data.ps1"
     ))?;
@@ -226,16 +233,17 @@ async fn check_service_data(paths: &ResolvedPaths, check_only: bool) -> Result<(
     if !run_install_script(command).await? {
         return Err("Windows service config and data require private directories and ordinary local paths with protected parents".into());
     }
-    let config = match Config::from_file(&paths.config_path) {
-        Ok(config) => config,
+    let snapshot = match StartupConfig::from_file(&paths.config_path) {
+        Ok(snapshot) => snapshot,
         Err(ConfigError::Io { source, .. })
             if !check_only && source.kind() == std::io::ErrorKind::NotFound =>
         {
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(error.to_string()),
     };
-    check_service_credentials(&config).await
+    check_service_credentials(snapshot.config()).await?;
+    Ok(Some(snapshot))
 }
 
 async fn check_service_credentials(config: &Config) -> Result<(), String> {

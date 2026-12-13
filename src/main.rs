@@ -65,9 +65,9 @@ enum Commands {
     },
     /// Run the read-only PQ-TLS HTTPS inventory server.
     Serve {
-        /// Require a preconfigured file before starting.
-        #[arg(long, hide = true)]
-        require_config: bool,
+        /// Retained for existing service registrations; serving always requires a config.
+        #[arg(long = "require-config", hide = true)]
+        _require_config: bool,
     },
     /// Collect local inventory once and print JSON to stdout.
     Collect {
@@ -203,11 +203,8 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             }
             cmd_init(&paths, global, password)
         }
-        Commands::Serve { require_config } => {
+        Commands::Serve { .. } => {
             let paths = resolve_paths(cli.config, cli.data_dir);
-            if require_config {
-                Config::from_file(&paths.config_path).map_err(|e| e.to_string())?;
-            }
             cmd_serve(&paths).await
         }
         Commands::Collect { pretty } => {

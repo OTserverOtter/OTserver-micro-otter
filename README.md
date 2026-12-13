@@ -84,6 +84,7 @@ set to `none`. Input is hidden, the default username is `otter`, and existing pa
 configurations are preserved. For unattended setup, pipe a UTF-8 password from your secret store
 into `init --password-stdin`. Use `init --non-interactive` to keep the current authentication
 settings or initialize a new configuration in `none` mode. Both cases can still start the agent.
+`serve` requires an existing configuration; run `init` first on a new installation.
 
 ### Configuration & Data Directory Resolution
 
@@ -91,7 +92,7 @@ When `--config` is not explicitly provided, Micro-Otter resolves paths in **user
 
 1. **User config** (if it exists)
 2. **Global config** (if it exists)
-3. **User config** (default on first run so `serve`, `collect`, `export`, and `doctor` work without root)
+3. **User config path** (the destination for `init` on first run)
 
 | Platform | Scope | Config File | Persistent Data Directory (UUID & TLS) |
 |---|---|---|---|
