@@ -133,27 +133,6 @@ pub async fn install(
     )
     .map_err(|e| format!("cannot open the service manager (run as Administrator): {e}"))?;
 
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let info = ServiceInfo {
-        name: name.into(),
-        display_name: "OTserver Micro-Otter Inventory Agent".into(),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: exe,
-        launch_arguments: vec![
-            "run-service".into(),
-            "--service-name".into(),
-            name.into(),
-            "--config".into(),
-            paths.config_path.as_os_str().into(),
-            "--data-dir".into(),
-            paths.data_dir.as_os_str().into(),
-        ],
-        dependencies: vec![],
-        account_name: None,
-        account_password: None,
-    };
     let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START;
     let service = match manager.open_service(name, access) {
         Ok(service) => {
@@ -174,6 +153,27 @@ pub async fn install(
     protect_service_data(paths).await?;
     let options = init_options(&paths.config_path, password)?;
     init_installation_with_options(paths, &options).map_err(|e| e.to_string())?;
+    let executable_path = install_service_binary().await?;
+    let info = ServiceInfo {
+        name: name.into(),
+        display_name: "OTserver Micro-Otter Inventory Agent".into(),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path,
+        launch_arguments: vec![
+            "run-service".into(),
+            "--service-name".into(),
+            name.into(),
+            "--config".into(),
+            paths.config_path.as_os_str().into(),
+            "--data-dir".into(),
+            paths.data_dir.as_os_str().into(),
+        ],
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
+    };
     let service = if let Some(service) = service {
         service.change_config(&info).map_err(|e| e.to_string())?;
         service
@@ -206,31 +206,55 @@ pub async fn install(
 }
 
 pub async fn protect_service_data(paths: &ResolvedPaths) -> Result<(), String> {
-    let system_root = std::env::var_os("SystemRoot").ok_or("Windows SystemRoot is not set")?;
-    let powershell =
-        PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let status = timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new(powershell)
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(include_str!(
-                "../packaging/windows/protect-service-data.ps1"
-            ))
-            .env("MICRO_OTTER_INSTALL_DATA_DIR", &paths.data_dir)
-            .env("MICRO_OTTER_INSTALL_CONFIG", &paths.config_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .map_err(|_| "timed out checking Windows service data permissions".to_string())?
-    .map_err(|e| format!("failed to check Windows service data permissions: {e}"))?;
-    if !status.success() {
+    let mut command = install_script(include_str!(
+        "../packaging/windows/protect-service-data.ps1"
+    ))?;
+    command
+        .env("MICRO_OTTER_INSTALL_DATA_DIR", &paths.data_dir)
+        .env("MICRO_OTTER_INSTALL_CONFIG", &paths.config_path);
+    if !run_install_script(command).await? {
         return Err("service data and configuration must be accessible only to SYSTEM and Administrators; use the elevated install-service.ps1 script".into());
     }
     Ok(())
+}
+
+async fn install_service_binary() -> Result<PathBuf, String> {
+    let source = std::env::current_exe().map_err(|e| e.to_string())?;
+    let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is not set")?;
+    let destination = PathBuf::from(program_files).join(r"Micro-Otter\micro-otter.exe");
+    let mut command = install_script(include_str!(
+        "../packaging/windows/install-service-binary.ps1"
+    ))?;
+    command
+        .env("MICRO_OTTER_INSTALL_BINARY_SOURCE", source)
+        .env("MICRO_OTTER_INSTALL_BINARY_DESTINATION", &destination);
+    if !run_install_script(command).await? {
+        return Err("could not install the service executable in Program Files; check the directory permissions and stop any Micro-Otter services using the installed executable".into());
+    }
+    Ok(destination)
+}
+
+fn install_script(script: &str) -> Result<tokio::process::Command, String> {
+    let system_root = std::env::var_os("SystemRoot").ok_or("Windows SystemRoot is not set")?;
+    let powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0");
+    let mut command = tokio::process::Command::new(powershell.join("powershell.exe"));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PSModulePath", powershell.join("Modules"))
+        .current_dir(&powershell)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    Ok(command)
+}
+
+async fn run_install_script(mut command: tokio::process::Command) -> Result<bool, String> {
+    timeout(Duration::from_secs(15), command.status())
+        .await
+        .map_err(|_| "Windows service installation helper timed out".to_string())?
+        .map(|status| status.success())
+        .map_err(|e| format!("failed to run Windows service installation helper: {e}"))
 }
 
 pub async fn uninstall(name: &str) -> Result<(), String> {

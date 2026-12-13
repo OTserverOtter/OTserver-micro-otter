@@ -4,7 +4,7 @@
 
 | Path | Purpose | ACL |
 |---|---|---|
-| `C:\Program Files\Micro-Otter\micro-otter.exe` | Agent binary | Standard Program Files |
+| `C:\Program Files\Micro-Otter\micro-otter.exe` | Agent binary | Only trusted system principals can modify it |
 | `C:\ProgramData\Micro-Otter\config.json` | Agent configuration | `SYSTEM` & `Administrators` only |
 | `C:\ProgramData\Micro-Otter\tls\` | Server ML-DSA-65 cert/key & client CA | `SYSTEM` & `Administrators` only |
 | `C:\ProgramData\Micro-Otter\password` | Password file created during setup | `SYSTEM` & `Administrators` only |
@@ -21,8 +21,10 @@ From an elevated PowerShell terminal:
 
 Enter and confirm the password when prompted. Input is hidden, the default username is `otter`,
 and installations that already use password or mutual TLS authentication keep their settings.
-The installer registers the native `MicroOtter` service with both configuration and data paths
-under `%ProgramData%\Micro-Otter`.
+Both the PowerShell wrapper and direct `micro-otter.exe install` copy the executable to
+`%ProgramFiles%\Micro-Otter` before registering it with the Service Control Manager. Setup rejects
+redirected or user-writable executable paths. The default configuration and data paths are under
+`%ProgramData%\Micro-Otter`.
 
 Optional parameters:
 - `-BinaryPath <path>`: Path to `micro-otter.exe`
@@ -88,7 +90,10 @@ the service. Reapply the desired startup type and start the service after an MSI
 
 ### Verify the service
 
-On a Windows test host, install with `-NoStart`, then run `Start-Service MicroOtter`,
+On a Windows test host, run the direct installer from a temporary directory, then use
+`sc.exe qc MicroOtter` to check that `BINARY_PATH_NAME` points to the Program Files copy. Check
+that a standard user cannot replace that copy or rename its parent directory. Repeat the check
+after updating with the PowerShell wrapper and `-NoStart`. Then run `Start-Service MicroOtter`,
 `Stop-Service MicroOtter`, and `Start-Service MicroOtter` from an elevated PowerShell terminal.
 Use `Get-Service MicroOtter` after each command to check `Running`, `Stopped`, and `Running`
 respectively. Run `micro-otter.exe certificate fingerprint` with the explicit service paths before

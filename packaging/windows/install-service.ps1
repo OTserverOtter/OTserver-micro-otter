@@ -3,9 +3,8 @@
 .SYNOPSIS
     Installs and registers the OTserver Micro-Otter Windows service.
 .DESCRIPTION
-    Creates C:\Program Files\Micro-Otter\ and C:\ProgramData\Micro-Otter\{tls,secrets},
-    copies the binary and initial configuration, protects service data, and
-    invokes the CLI installer before starting the MicroOtter service.
+    Deploys the executable to Program Files, protects service data and copies the
+    initial configuration, then invokes the CLI installer to register the service.
 #>
 [CmdletBinding()]
 param(
@@ -27,11 +26,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = Join-Path $env:ProgramFiles "Micro-Otter"
+$TargetExe  = Join-Path $env:ProgramFiles "Micro-Otter\micro-otter.exe"
 $DataDir    = Join-Path $env:ProgramData "Micro-Otter"
 $TlsDir     = Join-Path $DataDir "tls"
 $SecretsDir = Join-Path $DataDir "secrets"
-$TargetExe  = Join-Path $InstallDir "micro-otter.exe"
 $TargetCfg  = Join-Path $DataDir "config.json"
 
 if (-not $BinaryPath) {
@@ -43,6 +41,7 @@ if (-not $BinaryPath) {
 if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
     throw "Binary not found at '$BinaryPath'. Build with 'cargo build --release' or pass -BinaryPath."
 }
+$BinaryPath = (Get-Item -LiteralPath $BinaryPath).FullName
 
 function Set-RestrictedAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -87,21 +86,23 @@ if ($existing -and $existing.Status -ne "Stopped") {
     $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
 }
 
-Set-RestrictedAcl -Path $InstallDir
+$powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+& $powershell -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot "install-service-binary.ps1") `
+    -Source $BinaryPath -Destination $TargetExe
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install the protected service executable (exit code $LASTEXITCODE)."
+}
+
 Set-RestrictedAcl -Path $DataDir
 Set-RestrictedAcl -Path $TlsDir
 Set-RestrictedAcl -Path $SecretsDir
 
-foreach ($file in @($TargetExe, $TargetCfg, (Join-Path $DataDir "agent-id"), (Join-Path $DataDir "password"),
+foreach ($file in @($TargetCfg, (Join-Path $DataDir "agent-id"), (Join-Path $DataDir "password"),
                     (Join-Path $TlsDir "server.crt.pem"), (Join-Path $TlsDir "server.key.pem"))) {
     if ((Test-Path -LiteralPath $file) -and
         ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected an ordinary file at '$file'."
     }
-}
-
-if ((Resolve-Path -LiteralPath $BinaryPath).Path -ne $TargetExe) {
-    Copy-Item -LiteralPath $BinaryPath -Destination $TargetExe -Force
 }
 
 if (-not (Test-Path -LiteralPath $TargetCfg)) {
