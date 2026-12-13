@@ -162,6 +162,8 @@ jobs:
 
       - name: Ensure current stable Rust toolchain and target
         run: |
+          RUSTUP_HOME="$(rustup show home)"
+          rm -rf "${RUSTUP_HOME}/toolchains/stable-"*
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           rustup target add "${{ matrix.target }}"
