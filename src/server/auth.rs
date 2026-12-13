@@ -78,6 +78,10 @@ impl fmt::Debug for Authenticator {
 }
 
 impl Authenticator {
+    pub(crate) fn mode(&self) -> AuthMode {
+        self.mode
+    }
+
     /// Builds an [`Authenticator`] from the validated [`AuthenticationConfig`].
     pub fn from_config(cfg: &AuthenticationConfig) -> Result<Self, AuthError> {
         match cfg.mode {

@@ -19,6 +19,9 @@ pub const CONFIG_VERSION: u32 = 1;
 /// Default HTTPS listen port for OTserver Micro-Otter.
 pub const DEFAULT_PORT: u16 = 7984;
 
+/// Default username for password authentication.
+pub const DEFAULT_AUTH_USERNAME: &str = "otter";
+
 /// Protected top-level inventory paths that cannot be targeted by overrides.
 pub const PROTECTED_OVERRIDE_ROOTS: [&str; 6] = [
     "schema",
@@ -389,15 +392,7 @@ pub struct TlsConfig {
     pub client_ca_file: Option<PathBuf>,
 }
 
-/// Supported client authentication modes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthMode {
-    #[default]
-    None,
-    Password,
-    MtlsPq,
-}
+pub use crate::protocol::AuthMode;
 
 /// Authentication configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,16 +673,22 @@ impl SourceConfig {
 /// Loads the persistent installation UUID from `state_file`, or generates a new UUIDv4
 /// and persists it to `state_file` (creating parent directories as needed).
 pub fn load_or_create_agent_id(state_file: &Path) -> Result<Uuid, ConfigError> {
-    if state_file.exists() {
-        let raw = std::fs::read_to_string(state_file).map_err(|source| ConfigError::Io {
-            path: state_file.to_path_buf(),
-            source,
-        })?;
-        let trimmed = raw.trim();
-        return Uuid::parse_str(trimmed).map_err(|e| ConfigError::InvalidAgentId {
+    use std::io::{ErrorKind, Write};
+
+    let io_error = |source| ConfigError::Io {
+        path: state_file.to_path_buf(),
+        source,
+    };
+    let parse_id = |raw: String| {
+        Uuid::parse_str(raw.trim()).map_err(|e| ConfigError::InvalidAgentId {
             path: state_file.to_path_buf(),
             message: e.to_string(),
-        });
+        })
+    };
+    match std::fs::read_to_string(state_file) {
+        Ok(raw) => return parse_id(raw),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error)),
     }
 
     if let Some(parent) = state_file.parent()
@@ -700,12 +701,20 @@ pub fn load_or_create_agent_id(state_file: &Path) -> Result<Uuid, ConfigError> {
     }
 
     let id = Uuid::new_v4();
-    let content = format!("{id}\n");
-    std::fs::write(state_file, content).map_err(|source| ConfigError::Io {
-        path: state_file.to_path_buf(),
-        source,
-    })?;
-    Ok(id)
+    let staging = state_file.with_extension(format!("{id}.tmp"));
+    let mut file = std::fs::File::create_new(&staging).map_err(io_error)?;
+    let result = writeln!(file, "{id}").and_then(|()| file.sync_all());
+    drop(file);
+    // Publish the complete file without replacing an ID created by a concurrent process.
+    let result = result.and_then(|()| std::fs::hard_link(&staging, state_file));
+    let _ = std::fs::remove_file(staging);
+    match result {
+        Ok(()) => Ok(id),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            parse_id(std::fs::read_to_string(state_file).map_err(io_error)?)
+        }
+        Err(error) => Err(io_error(error)),
+    }
 }
 
 /// Indicates which scope a resolved configuration or data path came from.
@@ -989,7 +998,7 @@ fn default_max_header_bytes() -> usize {
 }
 
 fn default_username() -> String {
-    "otter".to_string()
+    DEFAULT_AUTH_USERNAME.to_string()
 }
 
 fn default_identity_schedule() -> CollectorScheduleConfig {

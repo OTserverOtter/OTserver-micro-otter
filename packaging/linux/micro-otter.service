@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=micro-otter
 Group=micro-otter
-ExecStart=/usr/local/bin/micro-otter serve --config /etc/micro-otter/config.json
+ExecStart=/usr/local/bin/micro-otter serve --require-config --config /etc/micro-otter/config.json --data-dir /var/lib/micro-otter
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=15s
@@ -23,8 +23,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/micro-otter
-ReadOnlyPaths=/etc/micro-otter
+StateDirectory=micro-otter
+StateDirectoryMode=0700
 UMask=0077
 
 # Kernel & Capability Hardening

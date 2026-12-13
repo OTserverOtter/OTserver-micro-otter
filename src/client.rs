@@ -28,7 +28,7 @@ use flate2::read::GzDecoder;
 use http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, ETAG, HOST, IF_NONE_MATCH, RETRY_AFTER,
 };
-use http::{HeaderValue, Method, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -46,11 +46,15 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::inventory::{InventoryDocument, InventorySection, RootIdentification, StatusResponse};
+use crate::inventory::{
+    INVENTORY_SCHEMA_VERSION, InventoryDocument, InventorySection, ROOT_SCHEMA_NAME,
+    RootIdentification, StatusResponse,
+};
 use crate::pq_tls::{
     CertificateError, ML_DSA_65_VERIFY_ALGS, inspect_and_validate_der, load_and_validate_ca_bundle,
     strict_pq_crypto_provider,
 };
+use crate::protocol::{AUTH_MODE_HEADER, AuthMode, ENCRYPTION_HEADER, PQ_TLS_13};
 use crate::schema::{InventoryValidationError, InventoryValidator, parse_inventory_slice};
 
 /// Default Micro-Otter HTTPS port.
@@ -343,13 +347,25 @@ impl MicroOtterClient {
 
     /// Fetches `GET /` (root agent identification and endpoint index).
     pub async fn fetch_root(&self) -> Result<RootIdentification, ClientError> {
-        let resp = self.send_get("/", None).await?;
+        let resp = self.send_get("/", None, true).await?;
         match resp {
             RawFetchResponse::Ok { body, .. } => Ok(serde_json::from_slice(&body)?),
             RawFetchResponse::NotModified { .. } => Err(ClientError::Http(
                 "unexpected 304 Not Modified without If-None-Match".to_string(),
             )),
         }
+    }
+
+    /// Reads the server's authentication requirement without sending a Basic authorization header.
+    /// `None` means a legacy agent did not advertise security requirements.
+    pub async fn fetch_auth_requirement(&self) -> Result<Option<AuthMode>, ClientError> {
+        let RawFetchResponse::Ok { body, headers, .. } = self.send_get("/", None, false).await?
+        else {
+            return Err(ClientError::Http(
+                "unexpected 304 Not Modified without If-None-Match".into(),
+            ));
+        };
+        parse_auth_requirement(&body, &headers)
     }
 
     /// Fetches `GET /api/v1/all` (optionally filtered by `include` sections and/or conditional
@@ -371,9 +387,9 @@ impl MicroOtterClient {
             _ => "/api/v1/all".to_string(),
         };
 
-        match self.send_get(&path, if_none_match).await? {
+        match self.send_get(&path, if_none_match, true).await? {
             RawFetchResponse::NotModified { etag } => Ok(FetchOutcome::NotModified { etag }),
-            RawFetchResponse::Ok { body, etag } => {
+            RawFetchResponse::Ok { body, etag, .. } => {
                 let doc = if let Some(validator) = &self.schema_validator {
                     validator
                         .parse_and_validate_slice(&body)
@@ -388,7 +404,7 @@ impl MicroOtterClient {
 
     /// Fetches `GET /api/v1/status` (per-collector health, timestamps, durations, and errors).
     pub async fn fetch_status(&self) -> Result<StatusResponse, ClientError> {
-        let resp = self.send_get("/api/v1/status", None).await?;
+        let resp = self.send_get("/api/v1/status", None, true).await?;
         match resp {
             RawFetchResponse::Ok { body, .. } => Ok(serde_json::from_slice(&body)?),
             RawFetchResponse::NotModified { .. } => Err(ClientError::Http(
@@ -405,9 +421,9 @@ impl MicroOtterClient {
         if_none_match: Option<&str>,
     ) -> Result<FetchOutcome<serde_json::Value>, ClientError> {
         let path = format!("/api/v1/{}", section.as_str());
-        match self.send_get(&path, if_none_match).await? {
+        match self.send_get(&path, if_none_match, true).await? {
             RawFetchResponse::NotModified { etag } => Ok(FetchOutcome::NotModified { etag }),
-            RawFetchResponse::Ok { body, etag } => {
+            RawFetchResponse::Ok { body, etag, .. } => {
                 let value: serde_json::Value = serde_json::from_slice(&body)?;
                 Ok(FetchOutcome::Modified { data: value, etag })
             }
@@ -418,6 +434,7 @@ impl MicroOtterClient {
         &self,
         path_and_query: &str,
         if_none_match: Option<&str>,
+        send_basic_auth: bool,
     ) -> Result<RawFetchResponse, ClientError> {
         let connect_target = (self.host.as_str(), self.port);
         let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(connect_target))
@@ -470,7 +487,7 @@ impl MicroOtterClient {
         if self.accept_gzip {
             req_builder = req_builder.header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         }
-        if let Some(auth_val) = &self.basic_auth_header {
+        if send_basic_auth && let Some(auth_val) = &self.basic_auth_header {
             req_builder = req_builder.header(AUTHORIZATION, auth_val.clone());
         }
         if let Some(etag) = if_none_match {
@@ -547,6 +564,7 @@ impl MicroOtterClient {
                     Ok(RawFetchResponse::Ok {
                         body: decoded,
                         etag,
+                        headers,
                     })
                 }
                 StatusCode::UNAUTHORIZED => Err(ClientError::Unauthorized),
@@ -575,8 +593,78 @@ impl MicroOtterClient {
 }
 
 enum RawFetchResponse {
-    Ok { body: Vec<u8>, etag: Option<String> },
-    NotModified { etag: Option<String> },
+    Ok {
+        body: Vec<u8>,
+        etag: Option<String>,
+        headers: HeaderMap,
+    },
+    NotModified {
+        etag: Option<String>,
+    },
+}
+
+fn parse_auth_requirement(
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<Option<AuthMode>, ClientError> {
+    let root: RootIdentification = serde_json::from_slice(body)?;
+    if root.schema != ROOT_SCHEMA_NAME
+        || root.schema_version != INVENTORY_SCHEMA_VERSION
+        || !root.endpoints.iter().any(|path| path == "/api/v1/all")
+    {
+        return Err(ClientError::Http(
+            "unrecognized Micro-Otter root response".into(),
+        ));
+    }
+
+    let encryption = headers.get_all(ENCRYPTION_HEADER);
+    let mut encryption = encryption.iter();
+    let mode = headers.get_all(AUTH_MODE_HEADER);
+    let mut mode = mode.iter();
+    let invalid = || ClientError::Http("invalid Micro-Otter root security requirements".into());
+    match (encryption.next(), mode.next()) {
+        (None, None) => Ok(None),
+        (Some(encrypted), Some(auth))
+            if encrypted == PQ_TLS_13 && encryption.next().is_none() && mode.next().is_none() =>
+        {
+            match auth.to_str().ok() {
+                Some("none") => Ok(Some(AuthMode::None)),
+                Some("password") => Ok(Some(AuthMode::Password)),
+                Some("mtls_pq") => Ok(Some(AuthMode::MtlsPq)),
+                _ => Err(invalid()),
+            }
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_advertisement_accepts_legacy_but_rejects_partial_or_conflicting_metadata() {
+        let legacy_root = br#"{
+            "schema": "micro-otter.root",
+            "schema_version": 1,
+            "agent": { "version": "0.1.0", "id": "550e8400-e29b-41d4-a716-446655440000" },
+            "endpoints": ["/api/v1/all"]
+        }"#;
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_auth_requirement(legacy_root, &headers).unwrap(), None);
+        assert!(parse_auth_requirement(b"{}", &headers).is_err());
+        headers.insert(AUTH_MODE_HEADER, HeaderValue::from_static("password"));
+        assert!(parse_auth_requirement(legacy_root, &headers).is_err());
+        headers.insert(ENCRYPTION_HEADER, HeaderValue::from_static("tls-1.2"));
+        assert!(parse_auth_requirement(legacy_root, &headers).is_err());
+        headers.insert(ENCRYPTION_HEADER, HeaderValue::from_static(PQ_TLS_13));
+        assert_eq!(
+            parse_auth_requirement(legacy_root, &headers).unwrap(),
+            Some(AuthMode::Password)
+        );
+        headers.append(AUTH_MODE_HEADER, HeaderValue::from_static("none"));
+        assert!(parse_auth_requirement(legacy_root, &headers).is_err());
+    }
 }
 
 fn map_validation_error(err: InventoryValidationError) -> ClientError {

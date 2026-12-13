@@ -13,6 +13,25 @@ use micro_otter::{
     parse_inventory_slice, parse_inventory_str, parse_inventory_value,
 };
 
+#[cfg(feature = "schema")]
+#[test]
+fn shared_inventory_conformance_cases() {
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("../contracts/inventory-v1.conformance.json")).unwrap();
+    let validator = micro_otter::InventoryValidator::new().unwrap();
+    for case in fixtures["cases"].as_array().unwrap() {
+        let mut document = fixtures["base"].as_object().unwrap().clone();
+        document.extend(case["patch"].as_object().unwrap().clone());
+        let result = validator.parse_and_validate_value(serde_json::Value::Object(document));
+        assert_eq!(
+            result.is_ok(),
+            case["valid"].as_bool().unwrap(),
+            "{}: {result:?}",
+            case["name"]
+        );
+    }
+}
+
 fn sample_valid_inventory_json() -> serde_json::Value {
     json!({
         "schema": "micro-otter.inventory",

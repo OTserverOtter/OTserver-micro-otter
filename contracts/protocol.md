@@ -51,6 +51,14 @@ All endpoints are read-only and support both `GET` and `HEAD`.
 ### 4.1 `GET /`
 Lightweight agent identification endpoint. Returns agent metadata and available API endpoints without inventory payload data.
 
+Successful root responses, including conditional `304` responses, advertise
+`Micro-Otter-Encryption: pq-tls-1.3` and `Micro-Otter-Auth-Mode` with the configured value `none`,
+`password`, or `mtls_pq`. The headers do not change the root JSON body or its `ETag`. The
+password mode does not require HTTP Basic on this endpoint; the network allow-list and PQ-TLS
+still apply, including client certificate verification in `mtls_pq` mode. Older agents may omit
+both headers. Clients must keep the same TLS verification and configured authentication policy
+when the headers are absent.
+
 **Response (`200 OK`)**:
 ```json
 {

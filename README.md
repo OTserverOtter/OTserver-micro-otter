@@ -79,6 +79,12 @@ cargo build --release
 sudo ./target/release/micro-otter init --global
 ```
 
+In a terminal, `init` asks you to enter and confirm a password when authentication is unset or
+set to `none`. Input is hidden, the default username is `otter`, and existing password and mTLS
+configurations are preserved. For unattended setup, pipe a UTF-8 password from your secret store
+into `init --password-stdin`. Use `init --non-interactive` to keep the current authentication
+settings or initialize a new configuration in `none` mode. Both cases can still start the agent.
+
 ### Configuration & Data Directory Resolution
 
 When `--config` is not explicitly provided, Micro-Otter resolves paths in **user-first, global-fallback** order:
@@ -95,6 +101,40 @@ When `--config` is not explicitly provided, Micro-Otter resolves paths in **user
 | **Windows** | Global (`init --global`) | `C:\ProgramData\Micro-Otter\config.json` | `C:\ProgramData\Micro-Otter` |
 
 When `--data-dir` is omitted, the data directory is paired with the resolved config scope (user config -> user data dir, global config -> global data dir, with automatic fallback to user data dir if a non-root process cannot write to the global data directory). Pass `--config <path>` and/or `--data-dir <path>` to override either location explicitly (`init --global` cannot be combined with `--config`).
+
+### Install as a service
+
+On Linux with systemd, run from the release directory:
+
+```bash
+sudo ./micro-otter install
+sudo systemctl start micro-otter.service
+```
+
+`install` enables the service at boot and prompts for a password in a terminal when needed.
+It installs the executable into `/usr/local/bin` and runs it as the dedicated `micro-otter`
+account. Configuration and its installer-managed password are root-owned and readable by the
+service group under `/etc/micro-otter`; the agent creates its UUID and TLS material in
+`/var/lib/micro-otter`. Use `install --non-interactive` to preserve an existing configuration
+or provision a new one in `none` mode, or pipe a password into `install --password-stdin`.
+
+Service paths are explicit. If using a custom Linux `--config`, place it under a root-owned
+directory that the service can traverse. A custom `--data-dir` must already be a private `0700`
+directory owned by `micro-otter`. Use the same `--config` and `--data-dir` when inspecting
+service state with `doctor` or `certificate info`. Stop the service before changing its
+configuration or replacing its registration. `sudo micro-otter uninstall` removes the
+CLI-installed systemd unit and preserves configuration and state.
+
+When upgrading an older Linux service, check its effective data directory before starting the
+new unit. A packaged unit that omitted `--data-dir` may have stored `agent-id` and `tls/` in
+`/var/lib/micro-otter/.local/share/micro-otter`. With the service stopped, move those files into
+`/var/lib/micro-otter` if the corresponding files are absent there. Preserve their ownership
+and permissions, and keep any paths referenced in the configuration accessible to the service.
+
+On Windows, run `packaging\windows\install-service.ps1` from an elevated PowerShell terminal.
+It installs the executable, restricts access to service data, prompts for a password if needed,
+and starts the native `MicroOtter` service. See [Windows service deployment](packaging/windows/README.md)
+for unattended and MSI installation.
 
 ## Using as a Rust Library (Otter Integration)
 

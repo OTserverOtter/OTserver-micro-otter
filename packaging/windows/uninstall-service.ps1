@@ -18,21 +18,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = "C:\Program Files\Micro-Otter"
-$DataDir    = "C:\ProgramData\Micro-Otter"
+$InstallDir = Join-Path $env:ProgramFiles "Micro-Otter"
+$DataDir    = Join-Path $env:ProgramData "Micro-Otter"
 
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
-    if ($existing.Status -ne "Stopped") {
-        Write-Host "Stopping service '$ServiceName'..."
-        Stop-Service -Name $ServiceName -Force
-        $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
-    }
-
-    Write-Host "Removing Windows service '$ServiceName'..."
-    & sc.exe delete $ServiceName | Out-Null
+    $TargetExe = Join-Path $InstallDir "micro-otter.exe"
+    & $TargetExe uninstall --service-name $ServiceName
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to delete service '$ServiceName' (sc.exe exit code $LASTEXITCODE)."
+        throw "Failed to remove service '$ServiceName' (micro-otter exit code $LASTEXITCODE)."
     }
 } else {
     Write-Host "Service '$ServiceName' is not installed."

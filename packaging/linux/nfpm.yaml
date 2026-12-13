@@ -13,6 +13,10 @@ description: |
 vendor: "OTserver"
 homepage: "https://github.com/AssetOtServer/OTserver-micro-otter"
 license: "AGPL-3.0-only"
+depends:
+  - systemd
+scripts:
+  postinstall: ./postinstall.sh
 
 contents:
   - src: ../../target/release/micro-otter
@@ -28,7 +32,7 @@ contents:
     file_info:
       mode: 0640
       owner: root
-      group: micro-otter
+      group: root
 
   - src: ./micro-otter.service
     dst: /usr/lib/systemd/system/micro-otter.service
@@ -63,25 +67,4 @@ contents:
     file_info:
       mode: 0750
       owner: root
-      group: micro-otter
-
-  - dst: /etc/micro-otter/secrets
-    type: dir
-    file_info:
-      mode: 0700
-      owner: micro-otter
-      group: micro-otter
-
-  - dst: /var/lib/micro-otter
-    type: dir
-    file_info:
-      mode: 0750
-      owner: micro-otter
-      group: micro-otter
-
-  - dst: /var/lib/micro-otter/tls
-    type: dir
-    file_info:
-      mode: 0700
-      owner: micro-otter
-      group: micro-otter
+      group: root

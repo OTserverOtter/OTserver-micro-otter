@@ -136,20 +136,8 @@ pub struct InitResult {
 
 /// Persists a [`Config`] to `config_path` as pretty-printed JSON.
 pub fn write_config_file(config_path: &Path, config: &Config) -> Result<(), AppError> {
-    if let Some(parent) = config_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| AppError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
     let serialized = serde_json::to_string_pretty(config)?;
-    fs::write(config_path, format!("{serialized}\n")).map_err(|source| AppError::Io {
-        path: config_path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    write_atomic_file(config_path, format!("{serialized}\n").as_bytes(), false)
 }
 
 /// Loads an existing JSON configuration file or initializes a default one when
@@ -165,19 +153,7 @@ pub fn load_or_init_config(
 
     let default_cfg = Config::default();
     if create_if_missing {
-        if let Some(parent) = config_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| AppError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let serialized = serde_json::to_string_pretty(&default_cfg)?;
-        fs::write(config_path, format!("{serialized}\n")).map_err(|source| AppError::Io {
-            path: config_path.to_path_buf(),
-            source,
-        })?;
+        write_config_file(config_path, &default_cfg)?;
     }
 
     Ok((default_cfg, false))
@@ -207,6 +183,7 @@ pub fn init_installation_with_options(
         InitSecurity::None => {
             config.authentication.mode = AuthMode::None;
             config.authentication.password_file = None;
+            config.tls.client_ca_file = None;
             config_modified = true;
         }
         InitSecurity::Password {
@@ -222,9 +199,9 @@ pub fn init_installation_with_options(
             let pw_path = password_file
                 .clone()
                 .unwrap_or_else(|| data_dir.join("password"));
-            write_password_file(&pw_path, password)?;
             config.authentication.mode = AuthMode::Password;
-            config.authentication.password_file = Some(pw_path);
+            config.authentication.password_file = Some(pw_path.clone());
+            config.tls.client_ca_file = None;
             if let Some(user) = username {
                 let trimmed = user.trim();
                 if trimmed.is_empty() {
@@ -234,6 +211,8 @@ pub fn init_installation_with_options(
                 }
                 config.authentication.username = trimmed.to_string();
             }
+            config.validate()?;
+            write_password_file(&pw_path, password)?;
             config_modified = true;
         }
         InitSecurity::MtlsPq { client_ca_file } => {
@@ -243,6 +222,7 @@ pub fn init_installation_with_options(
                 ));
             }
             config.authentication.mode = AuthMode::MtlsPq;
+            config.authentication.password_file = None;
             config.tls.client_ca_file = Some(client_ca_file.clone());
             config_modified = true;
         }
@@ -251,6 +231,9 @@ pub fn init_installation_with_options(
     if config_modified {
         config.validate()?;
         write_config_file(config_path, &config)?;
+        if config.authentication.mode != AuthMode::Password {
+            remove_managed_password(data_dir)?;
+        }
     }
 
     let agent_id = load_or_create_agent_id(&agent_id_path(data_dir))?;
@@ -379,6 +362,20 @@ pub fn generate_high_entropy_password() -> String {
 
 /// Writes `password` to `path` with restricted permissions (`0600` on Unix).
 pub fn write_password_file(path: &Path, password: &str) -> Result<(), AppError> {
+    write_atomic_file(path, format!("{password}\n").as_bytes(), true)
+}
+
+/// Removes the app-managed password without deleting caller-provided credential files.
+pub fn remove_managed_password(data_dir: &Path) -> Result<(), AppError> {
+    let path = data_dir.join("password");
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(AppError::Io { path, source }),
+    }
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), AppError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -388,31 +385,39 @@ pub fn write_password_file(path: &Path, password: &str) -> Result<(), AppError> 
         })?;
     }
 
+    let temporary = path.with_file_name(format!(".micro-otter-{}.tmp", Uuid::new_v4()));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = if private {
+            0o600
+        } else {
+            fs::symlink_metadata(path)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .map_or(0o666, |metadata| metadata.permissions().mode() & 0o777)
+        };
+        opts.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = private;
 
-    let mut file = opts.open(path).map_err(|source| AppError::Io {
-        path: path.to_path_buf(),
+    let mut file = opts.open(&temporary).map_err(|source| AppError::Io {
+        path: temporary.clone(),
         source,
     })?;
-    file.write_all(format!("{password}\n").as_bytes())
-        .map_err(|source| AppError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let replaced = written.and_then(|()| fs::rename(&temporary, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-
-    Ok(())
+    replaced.map_err(|source| AppError::Io {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// Loads and validates the existing ML-DSA-65 server certificate configured in `config`
@@ -899,7 +904,40 @@ mod tests {
         let validated = validate_config_file(&result.config_path).expect("valid config");
         assert_eq!(validated.authentication.mode, AuthMode::Password);
         assert_eq!(validated.authentication.username, "scanner");
-        assert_eq!(validated.authentication.password_file, Some(pw_file));
+        assert_eq!(
+            validated.authentication.password_file.as_ref(),
+            Some(&pw_file)
+        );
+
+        let switched = init_installation_with_options(
+            &paths,
+            &InitOptions {
+                security: InitSecurity::None,
+            },
+        )
+        .expect("switch away from password mode");
+        assert_eq!(switched.auth_mode, AuthMode::None);
+        assert!(switched.password_file.is_none());
+        assert!(!pw_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn password_write_replaces_a_symlink_with_a_private_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        fs::write(&original, b"unchanged").unwrap();
+        let password = dir.path().join("password");
+        symlink(&original, &password).unwrap();
+        write_password_file(&password, "replacement").unwrap();
+        assert_eq!(fs::read_to_string(original).unwrap(), "unchanged");
+        assert_eq!(fs::read_to_string(&password).unwrap(), "replacement\n");
+        assert_eq!(
+            fs::symlink_metadata(password).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

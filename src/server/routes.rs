@@ -22,6 +22,7 @@ use serde_json::json;
 
 use crate::cache::{InventoryCache, RenderedPayload, parse_include_param};
 use crate::inventory::InventorySection;
+use crate::protocol::{AUTH_MODE_HEADER, AuthMode, ENCRYPTION_HEADER, PQ_TLS_13};
 use crate::server::auth::{AuthDecision, Authenticator};
 use crate::server::compression::try_compress;
 
@@ -67,6 +68,19 @@ pub async fn handle_request<B>(
     };
 
     let path = req.uri().path();
+    let security_headers = |builder: http::response::Builder| {
+        if path != "/" {
+            return builder;
+        }
+        let auth_mode = match state.authenticator.mode() {
+            AuthMode::None => "none",
+            AuthMode::Password => "password",
+            AuthMode::MtlsPq => "mtls_pq",
+        };
+        builder
+            .header(ENCRYPTION_HEADER, PQ_TLS_13)
+            .header(AUTH_MODE_HEADER, auth_mode)
+    };
 
     // Application-level authentication
     match state
@@ -143,7 +157,7 @@ pub async fn handle_request<B>(
         if let Ok(etag_val) = HeaderValue::from_str(rendered.etag()) {
             builder = builder.header(ETAG, etag_val);
         }
-        return builder
+        return security_headers(builder)
             .body(Full::new(Bytes::new()))
             .expect("valid 304 response");
     }
@@ -179,7 +193,7 @@ pub async fn handle_request<B>(
         rendered.into_bytes()
     };
 
-    builder
+    security_headers(builder)
         .body(Full::new(payload))
         .expect("valid 200 response")
 }

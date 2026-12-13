@@ -38,10 +38,10 @@
                         DisplayName="OTserver Micro-Otter Inventory Agent"
                         Description="Standalone read-only endpoint inventory agent serving deterministic JSON over post-quantum TLS 1.3."
                         Type="ownProcess"
-                        Start="auto"
+                        Start="demand"
                         Account="LocalSystem"
                         ErrorControl="normal"
-                        Arguments='serve --config "[DATAFOLDER]config.json"'>
+                        Arguments='run-service --config "[DATAFOLDER]config.json" --data-dir "[DATAFOLDER]."'>
           <util:ServiceConfig FirstFailureActionType="restart"
                               SecondFailureActionType="restart"
                               ThirdFailureActionType="restart"
@@ -51,7 +51,6 @@
 
         <ServiceControl Id="MicroOtterServiceControl"
                         Name="MicroOtter"
-                        Start="install"
                         Stop="both"
                         Remove="uninstall"
                         Wait="yes" />
@@ -68,26 +67,25 @@
     <ComponentGroup Id="ProgramDataComponents">
       <Component Id="DefaultConfigFile" Directory="DATAFOLDER" NeverOverwrite="yes" Permanent="yes" Guid="D8B2E5F1-7C39-4A64-9D03-5F2A8E1C7B03">
         <CreateFolder>
-          <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-          <util:PermissionEx User="Administrators" GenericAll="yes" />
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
         </CreateFolder>
         <File Id="ConfigJson"
               Source="..\..\examples\default.json"
               Name="config.json"
-              KeyPath="yes" />
+              KeyPath="yes">
+          <PermissionEx Sddl="D:P(A;;FA;;;SY)(A;;FA;;;BA)" />
+        </File>
       </Component>
 
       <Component Id="TlsDirectory" Directory="TLSFOLDER" Permanent="yes" Guid="E4A7C1D9-5B26-4E81-8C44-9A3B7F2E6D04">
         <CreateFolder>
-          <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-          <util:PermissionEx User="Administrators" GenericAll="yes" />
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
         </CreateFolder>
       </Component>
 
       <Component Id="SecretsDirectory" Directory="SECRETSFOLDER" Permanent="yes" Guid="F9C3A8E2-1D47-4B95-A612-3D8E5C1B4F05">
         <CreateFolder>
-          <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-          <util:PermissionEx User="Administrators" GenericAll="yes" />
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
         </CreateFolder>
       </Component>
     </ComponentGroup>

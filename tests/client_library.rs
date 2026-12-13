@@ -158,6 +158,10 @@ async fn client_none_mode_with_fingerprint_pinning_accepts_match_and_rejects_mis
     let root = good_client.fetch_root().await.expect("fetch_root");
     assert_eq!(root.schema, "micro-otter.root");
     assert_eq!(root.schema_version, 1);
+    assert_eq!(
+        good_client.fetch_auth_requirement().await.unwrap(),
+        Some(AuthMode::None)
+    );
 
     let all = good_client.fetch_all(None, None).await.expect("fetch_all");
     let FetchOutcome::Modified { data, etag } = all else {
@@ -199,7 +203,7 @@ async fn client_none_mode_with_fingerprint_pinning_accepts_match_and_rejects_mis
     .expect("build bad pinned client");
 
     let err = bad_client
-        .fetch_root()
+        .fetch_auth_requirement()
         .await
         .expect_err("wrong fingerprint must fail");
     assert!(
@@ -298,6 +302,10 @@ async fn client_password_mode_supports_gzip_etag_include_and_rejects_wrong_passw
     ))
     .expect("build wrong-password client");
 
+    assert_eq!(
+        bad_client.fetch_auth_requirement().await.unwrap(),
+        Some(AuthMode::Password)
+    );
     let err = bad_client
         .fetch_all(None, None)
         .await
@@ -345,6 +353,10 @@ async fn client_mtls_pq_mode_with_ca_bundle_and_mldsa65_client_cert() {
 
     let root = client.fetch_root().await.expect("mtls fetch_root");
     assert_eq!(root.schema_version, 1);
+    assert_eq!(
+        client.fetch_auth_requirement().await.unwrap(),
+        Some(AuthMode::MtlsPq)
+    );
 
     let all = client.fetch_all(None, None).await.expect("mtls fetch_all");
     assert!(matches!(all, FetchOutcome::Modified { .. }));
@@ -359,7 +371,7 @@ async fn client_mtls_pq_mode_with_ca_bundle_and_mldsa65_client_cert() {
     .expect("build no-cert client");
 
     let err = no_cert_client
-        .fetch_root()
+        .fetch_auth_requirement()
         .await
         .expect_err("mtls_pq without client cert must fail");
     assert!(

@@ -483,35 +483,45 @@ impl InventoryCache {
         attempt_time: DateTime<Utc>,
         duration_ms: u64,
     ) {
+        let current = matches!(
+            output.status.state,
+            CollectorState::Ok | CollectorState::Partial
+        );
+        if current
+            && output
+                .payload
+                .as_ref()
+                .is_none_or(|payload| payload.section() != section)
+        {
+            self.record_collector_failure(
+                section,
+                "collector did not return a matching section payload",
+                attempt_time,
+                duration_ms,
+            )
+            .await;
+            return;
+        }
         let mut state = self.state.lock().await;
 
-        let had_payload = output.payload.is_some();
-        if let Some(payload) = output.payload {
-            if payload.section() == section {
-                state.apply_payload(payload);
-            } else {
-                warn!(
-                    expected = %section,
-                    actual = %payload.section(),
-                    "collector returned mismatched payload section; ignoring payload"
-                );
-            }
+        if current && let Some(payload) = output.payload {
+            state.apply_payload(payload);
         }
 
+        let has_prior = state.has_valid_data(section);
         let entry = state
             .collectors
             .entry(section)
             .or_insert_with(CollectorStatusDetail::pending);
-        entry.state = output.status.state;
+        entry.state = if has_prior && output.status.state == CollectorState::Error {
+            CollectorState::Stale
+        } else {
+            output.status.state
+        };
         entry.last_attempt = Some(attempt_time);
         entry.duration_ms = Some(duration_ms);
         entry.error = output.status.message;
-        if had_payload
-            && matches!(
-                output.status.state,
-                CollectorState::Ok | CollectorState::Partial
-            )
-        {
+        if current {
             entry.last_success = Some(attempt_time);
         }
 

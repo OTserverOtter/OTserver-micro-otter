@@ -1,0 +1,56 @@
+{
+  "base": {
+    "schema": "micro-otter.inventory",
+    "schema_version": 1,
+    "agent": { "id": "550e8400-e29b-41d4-a716-446655440000", "version": "0.1.0" }
+  },
+  "cases": [
+    { "name": "minimal envelope", "patch": {}, "valid": true },
+    {
+      "name": "network bounds and permitted extensions",
+      "patch": {
+        "network": {
+          "interfaces": [
+            {
+              "name": "eth0",
+              "vlan_id": 4095,
+              "addresses": [{ "ip": "192.0.2.1", "prefix": 24 }, { "ip": "2001:db8::1", "prefix": 128 }]
+            }
+          ]
+        },
+        "security": {
+          "firewall": { "profiles": [{ "name": "private", "enabled": true }] },
+          "security_software": [{ "name": "Host protection", "definition_version": "1.0" }]
+        },
+        "custom": { "zone": { "number": 2 } },
+        "overrides": { "identity.hostname": { "source": "static", "original_value": null } }
+      },
+      "valid": true
+    },
+    {
+      "name": "unsupported version",
+      "patch": { "schema_version": 2 },
+      "valid": false
+    },
+    {
+      "name": "blank agent version",
+      "patch": { "agent": { "id": "550e8400-e29b-41d4-a716-446655440000", "version": " " } },
+      "valid": false
+    },
+    {
+      "name": "missing prefix",
+      "patch": { "network": { "interfaces": [{ "addresses": [{ "ip": "192.0.2.1" }] }] } },
+      "valid": false
+    },
+    {
+      "name": "unknown hardware field",
+      "patch": { "hardware": { "extra": 0 } },
+      "valid": false
+    },
+    {
+      "name": "invalid override source",
+      "patch": { "overrides": { "identity.hostname": { "source": "generated" } } },
+      "valid": false
+    }
+  ]
+}

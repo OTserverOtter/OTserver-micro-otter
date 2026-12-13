@@ -186,7 +186,7 @@ fn cli_init_with_password_and_low_security_recommendation() {
         .unwrap();
     assert!(no_pw_out.status.success());
     let no_pw_stderr = String::from_utf8_lossy(&no_pw_out.stderr);
-    assert!(no_pw_stderr.contains("micro-otter init --password"));
+    assert!(no_pw_stderr.contains("micro-otter init --password-stdin"));
 
     // With --password, init configures password auth, writes password file, and does not warn
     let secret = "my-strong-init-password-123";
@@ -215,6 +215,61 @@ fn cli_init_with_password_and_low_security_recommendation() {
 
     let pw_file = data_dir.join("password");
     assert_eq!(fs::read_to_string(&pw_file).unwrap().trim(), secret);
+}
+
+#[test]
+fn cli_init_reads_unattended_password_from_stdin_and_preserves_it_on_reinit() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let data = dir.path().join("state");
+    let init = || {
+        let mut command = micro_otter_bin();
+        command
+            .arg("init")
+            .arg("--config")
+            .arg(&config)
+            .arg("--data-dir")
+            .arg(&data);
+        command
+    };
+    let secret = "unattended-test-password";
+    let mut child = init()
+        .arg("--password-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{secret}\r").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains(secret));
+
+    assert!(
+        init()
+            .arg("--non-interactive")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(cfg["authentication"]["mode"], "password");
+    assert_eq!(cfg["authentication"]["username"], "otter");
+    assert_eq!(
+        fs::read_to_string(data.join("password"))
+            .unwrap()
+            .trim_end(),
+        secret
+    );
 }
 
 #[test]

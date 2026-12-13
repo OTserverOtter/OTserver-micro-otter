@@ -1,0 +1,276 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
+use std::path::{Component, Path};
+use std::process::Stdio;
+use std::time::Duration;
+
+use nix::unistd::{Group, User, geteuid};
+use tempfile::NamedTempFile;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+use micro_otter::app::{InitSecurity, write_config_file, write_password_file};
+use micro_otter::config::{AuthMode, Config};
+
+use super::{ResolvedPaths, SetupPassword, init_options};
+
+const NAME: &str = "micro-otter";
+const UNIT_NAME: &str = "micro-otter.service";
+const UNIT_PATH: &str = "/etc/systemd/system/micro-otter.service";
+const BINARY_PATH: &str = "/usr/local/bin/micro-otter";
+const CONFIG_PATH: &str = "/etc/micro-otter/config.json";
+const DATA_DIR: &str = "/var/lib/micro-otter";
+const UNIT: &str = include_str!("../packaging/linux/micro-otter.service");
+const SYSUSERS: &str = include_str!("../packaging/linux/micro-otter.sysusers");
+
+pub async fn install(paths: &ResolvedPaths, password: SetupPassword) -> Result<(), String> {
+    require_root()?;
+    let unit = unit_for(paths)?;
+    let config = &paths.config_path;
+    let config_parent = config.parent().ok_or("service config must be a file")?;
+    let config_dir = Path::new("/etc/micro-otter");
+    trusted_path(config_parent, true, config_parent == config_dir)?;
+    if config_parent == config_dir && !config_dir.exists() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(config_dir)
+            .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
+    }
+    trusted_path(config, false, true)?;
+    trusted_path(Path::new("/etc/systemd/system"), true, false)?;
+    trusted_path(Path::new("/usr/local/bin"), true, false)?;
+
+    let options = init_options(config, password)?;
+    let has_account = User::from_name(NAME).map_err(|e| e.to_string())?.is_some();
+    if !has_account {
+        let line = SYSUSERS
+            .lines()
+            .find(|line| line.starts_with("u "))
+            .expect("packaged account");
+        system_command("systemd-sysusers", &["--inline", line]).await?;
+    }
+    let user = User::from_name(NAME)
+        .map_err(|e| e.to_string())?
+        .ok_or("service account missing")?;
+    let group = Group::from_name(NAME)
+        .map_err(|e| e.to_string())?
+        .ok_or("service group missing")?;
+    if user.uid.is_root() || group.gid.as_raw() == 0 || user.gid != group.gid {
+        return Err("micro-otter requires a dedicated non-root user and group".into());
+    }
+
+    if paths.data_dir != Path::new(DATA_DIR) {
+        let data_parent = paths
+            .data_dir
+            .parent()
+            .ok_or("service data must be a dedicated directory")?;
+        trusted_path(data_parent, true, false)?;
+        let state = fs::symlink_metadata(&paths.data_dir).map_err(|e| {
+            format!(
+                "prepare {} for the micro-otter account: {e}",
+                paths.data_dir.display()
+            )
+        })?;
+        if !state.is_dir() || state.uid() != user.uid.as_raw() || state.mode() & 0o077 != 0 {
+            return Err(
+                "custom --data-dir must be a real directory owned by micro-otter with mode 0700"
+                    .into(),
+            );
+        }
+    }
+
+    if config_parent == config_dir {
+        group_readable(config_dir, group.gid.as_raw(), 0o750)?;
+    }
+    let config_exists = config.try_exists().map_err(|e| e.to_string())?;
+    let mut cfg = if config_exists {
+        Config::from_file(config).map_err(|e| e.to_string())?
+    } else {
+        Config::default()
+    };
+    if let InitSecurity::Password { password, .. } = options.security {
+        let secret_path = config.with_file_name(format!(
+            "{}.password",
+            config
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("invalid config filename")?
+        ));
+        trusted_path(&secret_path, false, true)?;
+        cfg.authentication.mode = AuthMode::Password;
+        cfg.authentication.password_file = Some(secret_path.clone());
+        cfg.tls.client_ca_file = None;
+        cfg.validate().map_err(|e| e.to_string())?;
+        write_password_file(&secret_path, &password).map_err(|e| e.to_string())?;
+        group_readable(&secret_path, group.gid.as_raw(), 0o640)?;
+        write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+    } else if !config_exists {
+        write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+    }
+    group_readable(config, group.gid.as_raw(), 0o640)?;
+
+    let mut executable = File::open("/proc/self/exe").map_err(|e| e.to_string())?;
+    write_atomic(Path::new(BINARY_PATH), 0o755, |file| {
+        io::copy(&mut executable, file).map(|_| ())
+    })?;
+    write_atomic(Path::new(UNIT_PATH), 0o644, |file| {
+        file.write_all(unit.as_bytes())
+    })?;
+    system_command("systemctl", &["daemon-reload"]).await?;
+    system_command("systemctl", &["enable", UNIT_NAME]).await?;
+    println!("Installed and enabled '{UNIT_NAME}'. Start it with 'systemctl start {UNIT_NAME}'.");
+    Ok(())
+}
+
+pub async fn uninstall() -> Result<(), String> {
+    require_root()?;
+    let unit = Path::new(UNIT_PATH);
+    if unit.symlink_metadata().is_ok() {
+        system_command("systemctl", &["disable", "--now", UNIT_NAME]).await?;
+        fs::remove_file(unit).map_err(|e| format!("failed to remove {UNIT_PATH}: {e}"))?;
+        system_command("systemctl", &["daemon-reload"]).await?;
+    }
+    println!("Uninstalled the CLI-managed '{UNIT_NAME}'.");
+    Ok(())
+}
+
+fn unit_for(paths: &ResolvedPaths) -> Result<String, String> {
+    let config = unit_path(&paths.config_path)?;
+    let data = unit_path(&paths.data_dir)?;
+    let mut unit = UNIT.replace(
+        &format!("ExecStart={BINARY_PATH} serve --require-config --config {CONFIG_PATH} --data-dir {DATA_DIR}"),
+        &format!("ExecStart=:{BINARY_PATH} serve --require-config --config {config} --data-dir {data}"),
+    );
+    if paths.data_dir != Path::new(DATA_DIR) {
+        unit = unit.replace(
+            "StateDirectory=micro-otter\nStateDirectoryMode=0700",
+            &format!("ReadWritePaths={data}"),
+        );
+    }
+    Ok(unit)
+}
+
+fn unit_path(path: &Path) -> Result<String, String> {
+    let value = path
+        .to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+        .ok_or("systemd service paths must be UTF-8 without control characters")?;
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err("systemd service paths must not contain '..'".into());
+    }
+    Ok(format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    ))
+}
+
+fn require_root() -> Result<(), String> {
+    if !geteuid().is_root() {
+        return Err("service installation and removal require root (sudo)".into());
+    }
+    Ok(())
+}
+
+fn trusted_path(path: &Path, directory: bool, may_be_missing: bool) -> Result<(), String> {
+    for ancestor in path.ancestors().skip(1).chain(std::iter::once(path)) {
+        let is_leaf = ancestor == path;
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta)
+                if meta.uid() == 0
+                    && meta.mode() & 0o022 == 0
+                    && if !is_leaf || directory {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file() && meta.nlink() == 1
+                    } => {}
+            Err(e) if is_leaf && may_be_missing && e.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(format!(
+                    "{} must be root-owned and protected against modification by other users",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn group_readable(path: &Path, gid: u32, mode: u32) -> Result<(), String> {
+    chown(path, Some(0), Some(gid))
+        .and_then(|_| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+        .map_err(|e| format!("failed to set permissions on {}: {e}", path.display()))
+}
+
+fn write_atomic(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), String> {
+    let result = (|| {
+        let mut temp = NamedTempFile::new_in(path.parent().expect("installation parent"))?;
+        write(temp.as_file_mut())?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok::<(), io::Error>(())
+    })();
+    result.map_err(|e| format!("failed to install {}: {e}", path.display()))
+}
+
+async fn system_command(tool: &str, args: &[&str]) -> Result<(), String> {
+    let binary = Path::new("/usr/bin").join(tool);
+    let binary = if binary.is_file() {
+        binary
+    } else {
+        Path::new("/bin").join(tool)
+    };
+    let status = timeout(
+        Duration::from_secs(30),
+        Command::new(binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| format!("{tool} {} timed out", args.join(" ")))?
+    .map_err(|e| format!("could not run {tool}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{tool} {} failed ({status})", args.join(" ")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_unit_preserves_hardening_and_explicit_paths() {
+        let paths = super::super::service_paths(
+            Some("/etc/micro-otter/my $file%\".json".into()),
+            Some("/srv/micro otter/state".into()),
+        )
+        .unwrap();
+        let unit = unit_for(&paths).unwrap();
+        assert!(unit.contains("User=micro-otter\nGroup=micro-otter"));
+        assert!(unit.contains("CapabilityBoundingSet=\nAmbientCapabilities="));
+        assert!(unit.contains(
+            r#"--config "/etc/micro-otter/my $file%%\".json" --data-dir "/srv/micro otter/state""#
+        ));
+        assert!(unit.contains("ReadWritePaths=\"/srv/micro otter/state\""));
+        assert!(!unit.contains("StateDirectory="));
+        let default_unit = unit_for(&super::super::service_paths(None, None).unwrap()).unwrap();
+        assert!(default_unit.contains("StateDirectory=micro-otter"));
+    }
+}

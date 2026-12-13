@@ -6,12 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(target_os = "linux")]
-use std::fs;
+use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 #[cfg(unix)]
 use tracing::error;
 use tracing::{info, warn};
@@ -29,8 +28,13 @@ use micro_otter::config::{
 use micro_otter::inventory::{INVENTORY_SCHEMA_NAME, INVENTORY_SCHEMA_VERSION};
 use micro_otter::server::certificates::EXPIRY_WARNING_DAYS;
 
+#[cfg(target_os = "linux")]
+mod service_linux;
+#[cfg(windows)]
+mod service_windows;
+
 /// OTserver Micro-Otter: standalone read-only endpoint inventory agent.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "micro-otter",
     version,
@@ -49,19 +53,22 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum Commands {
     /// Initialize default config (if absent), persistent UUID, and self-signed ML-DSA-65 cert.
     Init {
         /// Initialize in global system directories instead of user directories.
         #[arg(long, conflicts_with = "config")]
         global: bool,
-        /// Configure HTTP Basic password authentication over PQ-TLS during initialization.
-        #[arg(long, value_name = "PASSWORD")]
-        password: Option<String>,
+        #[command(flatten)]
+        password: SetupPassword,
     },
     /// Run the read-only PQ-TLS HTTPS inventory server.
-    Serve,
+    Serve {
+        /// Require a preconfigured file before starting.
+        #[arg(long, hide = true)]
+        require_config: bool,
+    },
     /// Collect local inventory once and print JSON to stdout.
     Collect {
         /// Pretty-print JSON output.
@@ -78,9 +85,25 @@ enum Commands {
         pretty: bool,
     },
     /// Install OTserver Micro-Otter as an OS service.
-    Install,
+    Install {
+        #[command(flatten)]
+        password: SetupPassword,
+        #[cfg(windows)]
+        #[arg(long, default_value = service_windows::DEFAULT_NAME)]
+        service_name: String,
+    },
     /// Uninstall the OTserver Micro-Otter OS service.
-    Uninstall,
+    Uninstall {
+        #[cfg(windows)]
+        #[arg(long, default_value = service_windows::DEFAULT_NAME)]
+        service_name: String,
+    },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    RunService {
+        #[arg(long, default_value = service_windows::DEFAULT_NAME)]
+        service_name: String,
+    },
     /// Diagnose configuration, security mode, TLS certificate, permissions, and collectors.
     Doctor,
     /// Validate configuration against both runtime rules and configuration-v1.schema.json.
@@ -98,6 +121,19 @@ enum Commands {
     },
     /// Print agent version, API version, and mandatory PQ-TLS profile.
     Version,
+}
+
+#[derive(Args)]
+struct SetupPassword {
+    /// Set a password from the command line (prefer --password-stdin for automation).
+    #[arg(long, value_name = "PASSWORD", conflicts_with = "password_stdin")]
+    password: Option<String>,
+    /// Set a password from the first line of standard input.
+    #[arg(long, conflicts_with = "password")]
+    password_stdin: bool,
+    /// Skip the terminal prompt and retain existing authentication (or start with none).
+    #[arg(long)]
+    non_interactive: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,16 +154,15 @@ fn init_tracing() {
         .try_init();
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
     // Only initialize tracing for daemon commands so JSON stdout commands stay pure.
-    if matches!(cli.command, Commands::Serve) {
+    if matches!(cli.command, Commands::Serve { .. }) {
         init_tracing();
     }
 
-    match run(cli).await {
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -136,14 +171,43 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), String> {
+fn run(cli: Cli) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Commands::RunService { service_name } = cli.command {
+        let (Some(config), Some(data_dir)) = (cli.config, cli.data_dir) else {
+            return Err("run-service requires --config and --data-dir".into());
+        };
+        return service_windows::dispatch(
+            service_paths(Some(config), Some(data_dir))?,
+            service_name,
+        );
+    }
+    runtime()?.block_on(run_cli(cli))
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start runtime: {e}"))
+}
+
+async fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init { global, password } => {
             let paths = resolve_init_paths(global, cli.config, cli.data_dir);
+            #[cfg(windows)]
+            if global {
+                service_windows::protect_service_data(&paths).await?;
+            }
             cmd_init(&paths, global, password)
         }
-        Commands::Serve => {
+        Commands::Serve { require_config } => {
             let paths = resolve_paths(cli.config, cli.data_dir);
+            if require_config {
+                Config::from_file(&paths.config_path).map_err(|e| e.to_string())?;
+            }
             cmd_serve(&paths).await
         }
         Commands::Collect { pretty } => {
@@ -154,11 +218,37 @@ async fn run(cli: Cli) -> Result<(), String> {
             let paths = resolve_paths(cli.config, cli.data_dir);
             cmd_export(&paths, &output, pretty).await
         }
-        Commands::Install => {
-            let paths = resolve_paths(cli.config, cli.data_dir);
-            cmd_install(&paths.config_path, &paths.data_dir)
+        Commands::Install {
+            password,
+            #[cfg(windows)]
+            service_name,
+        } => {
+            let paths = service_paths(cli.config, cli.data_dir)?;
+            #[cfg(target_os = "linux")]
+            return service_linux::install(&paths, password).await;
+            #[cfg(windows)]
+            return service_windows::install(&paths, password, &service_name).await;
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = (paths, password);
+                Err("service installation is supported on Linux (systemd) and Windows only".into())
+            }
         }
-        Commands::Uninstall => cmd_uninstall(),
+        Commands::Uninstall {
+            #[cfg(windows)]
+            service_name,
+        } => {
+            #[cfg(target_os = "linux")]
+            return service_linux::uninstall().await;
+            #[cfg(windows)]
+            return service_windows::uninstall(&service_name).await;
+            #[cfg(not(any(target_os = "linux", windows)))]
+            return Err(
+                "service uninstallation is supported on Linux (systemd) and Windows only".into(),
+            );
+        }
+        #[cfg(windows)]
+        Commands::RunService { .. } => unreachable!("SCM dispatch does not use the CLI runtime"),
         Commands::Doctor => {
             let paths = resolve_paths(cli.config, cli.data_dir);
             cmd_doctor(&paths.config_path, &paths.data_dir)
@@ -179,6 +269,20 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+fn service_paths(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<ResolvedPaths, String> {
+    let paths = resolve_paths(
+        Some(config.unwrap_or_else(micro_otter::config::global_config_path)),
+        Some(data_dir.unwrap_or_else(micro_otter::config::global_data_dir)),
+    );
+    if !paths.config_path.is_absolute() || !paths.data_dir.is_absolute() {
+        return Err("service --config and --data-dir must be absolute paths".into());
+    }
+    Ok(paths)
+}
+
 fn format_global_permission_hint(err: &AppError, global: bool) -> String {
     if global && err.is_permission_denied() {
         format!(
@@ -190,22 +294,73 @@ fn format_global_permission_hint(err: &AppError, global: bool) -> String {
     }
 }
 
-fn cmd_init(
-    paths: &ResolvedPaths,
-    global: bool,
-    password: Option<String>,
-) -> Result<(), String> {
-    let options = match password {
-        Some(password) => InitOptions {
-            security: InitSecurity::Password {
-                password,
-                username: None,
-                password_file: None,
-            },
-        },
-        None => InitOptions::default(),
+fn init_options(config_path: &Path, args: SetupPassword) -> Result<InitOptions, String> {
+    let password = if let Some(password) = args.password {
+        password
+    } else if args.password_stdin {
+        let stdin = io::stdin();
+        if stdin.is_terminal() {
+            return Err("use init without --password-stdin for a hidden terminal prompt".into());
+        }
+        let mut line = Vec::new();
+        use io::Read;
+        stdin
+            .lock()
+            .take(8193)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("failed to read password from stdin: {e}"))?;
+        if line.len() > 8192 {
+            return Err("password input exceeds 8192 bytes".into());
+        }
+        String::from_utf8(line)
+            .map_err(|_| "password input must be UTF-8".to_string())?
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    } else if !args.non_interactive
+        && io::stdin().is_terminal()
+        && config_auth_mode(config_path)? == AuthMode::None
+    {
+        let password = rpassword::prompt_password("Set Micro-Otter password: ")
+            .map_err(|e| format!("failed to read password from terminal: {e}"))?;
+        let confirmation = rpassword::prompt_password("Confirm Micro-Otter password: ")
+            .map_err(|e| format!("failed to read confirmation from terminal: {e}"))?;
+        if password != confirmation {
+            return Err("passwords do not match".into());
+        }
+        password
+    } else {
+        return Ok(InitOptions::default());
     };
-    let result = init_installation_with_options(paths, &options)
+    if password.trim().is_empty() || password.contains(['\r', '\n']) {
+        return Err("password must be nonempty and contain no line breaks".into());
+    }
+    Ok(InitOptions {
+        security: InitSecurity::Password {
+            password,
+            username: None,
+            password_file: None,
+        },
+    })
+}
+
+fn config_auth_mode(path: &Path) -> Result<AuthMode, String> {
+    match path.try_exists() {
+        Ok(true) => Config::from_file(path)
+            .map(|config| config.authentication.mode)
+            .map_err(|e| e.to_string()),
+        Ok(false) => Ok(AuthMode::None),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+fn cmd_init(paths: &ResolvedPaths, global: bool, password: SetupPassword) -> Result<(), String> {
+    let options = init_options(&paths.config_path, password)?;
+    let mut paths = paths.clone();
+    if matches!(options.security, InitSecurity::Password { .. }) {
+        paths.data_dir = std::path::absolute(&paths.data_dir)
+            .map_err(|e| format!("failed to resolve the password directory: {e}"))?;
+    }
+    let result = init_installation_with_options(&paths, &options)
         .map_err(|e| format_global_permission_hint(&e, global))?;
 
     println!("OTserver Micro-Otter initialized:");
@@ -232,8 +387,8 @@ fn cmd_init(
     if result.auth_mode == AuthMode::None {
         eprintln!(
             "\nWARNING: No authentication is configured (authentication.mode = \"none\").\n  \
-             It is recommended to initialize with password authentication:\n    \
-             micro-otter init --password \"<strong-password>\"\n"
+             Run 'micro-otter init' in a terminal to set a password, or use \
+             'micro-otter init --password-stdin' for unattended provisioning.\n"
         );
     }
     Ok(())
@@ -241,19 +396,21 @@ fn cmd_init(
 
 async fn cmd_serve(paths: &ResolvedPaths) -> Result<(), String> {
     let agent = start_agent(paths).await.map_err(|e| e.to_string())?;
+    warn_if_unauthenticated(&agent);
+    wait_for_shutdown_signal().await;
+    info!("shutdown signal received; stopping server and scheduler");
+    agent.shutdown().await;
+    info!("OTserver Micro-Otter stopped cleanly");
+    Ok(())
+}
 
+fn warn_if_unauthenticated(agent: &micro_otter::app::RunningAgent) {
     if let Some(warning) = agent.low_security_warning() {
         eprintln!("\n========================================================================");
         eprintln!("{warning}");
         eprintln!("========================================================================\n");
         warn!("{warning}");
     }
-
-    wait_for_shutdown_signal().await;
-    info!("shutdown signal received; stopping server and scheduler");
-    agent.shutdown().await;
-    info!("OTserver Micro-Otter stopped cleanly");
-    Ok(())
 }
 
 async fn wait_for_shutdown_signal() {
@@ -405,151 +562,6 @@ fn cmd_doctor(config_path: &Path, data_dir: &Path) -> Result<(), String> {
             "doctor found {} fatal issue(s)",
             report.fatal_count()
         ))
-    }
-}
-
-fn cmd_install(config_path: &Path, data_dir: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("failed to determine current executable path: {e}"))?;
-
-    #[cfg(target_os = "linux")]
-    {
-        let unit_path = Path::new("/etc/systemd/system/micro-otter.service");
-        let unit_content = format!(
-            "[Unit]\n\
-             Description=OTserver Micro-Otter Endpoint Inventory Agent\n\
-             After=network-online.target\n\
-             Wants=network-online.target\n\
-             \n\
-             [Service]\n\
-             Type=simple\n\
-             ExecStart={} serve --config {} --data-dir {}\n\
-             Restart=on-failure\n\
-             RestartSec=5s\n\
-             NoNewPrivileges=true\n\
-             ProtectSystem=strict\n\
-             ProtectHome=true\n\
-             PrivateTmp=true\n\
-             ReadWritePaths={}\n\
-             \n\
-             [Install]\n\
-             WantedBy=multi-user.target\n",
-            exe.display(),
-            config_path.display(),
-            data_dir.display(),
-            data_dir.display(),
-        );
-
-        fs::write(unit_path, unit_content).map_err(|e| {
-            format!(
-                "failed to write systemd unit '{}' (run with root/sudo privileges): {e}",
-                unit_path.display()
-            )
-        })?;
-
-        let reload = std::process::Command::new("systemctl")
-            .arg("daemon-reload")
-            .status()
-            .map_err(|e| format!("failed to run 'systemctl daemon-reload': {e}"))?;
-        if !reload.success() {
-            return Err("systemctl daemon-reload failed".to_string());
-        }
-
-        let enable = std::process::Command::new("systemctl")
-            .args(["enable", "micro-otter.service"])
-            .status()
-            .map_err(|e| format!("failed to run 'systemctl enable micro-otter.service': {e}"))?;
-        if !enable.success() {
-            return Err("systemctl enable micro-otter.service failed".to_string());
-        }
-
-        println!(
-            "Installed and enabled systemd service at {}",
-            unit_path.display()
-        );
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let bin_path = format!(
-            "\"{}\" serve --config \"{}\" --data-dir \"{}\"",
-            exe.display(),
-            config_path.display(),
-            data_dir.display()
-        );
-        let status = std::process::Command::new("sc.exe")
-            .args([
-                "create",
-                "MicroOtter",
-                "binPath=",
-                &bin_path,
-                "start=",
-                "auto",
-                "DisplayName=",
-                "OTserver Micro-Otter Inventory Agent",
-            ])
-            .status()
-            .map_err(|e| format!("failed to run sc.exe (run as Administrator): {e}"))?;
-        if !status.success() {
-            return Err(
-                "sc.exe create MicroOtter failed (ensure Administrator privileges)".to_string(),
-            );
-        }
-        println!("Installed Windows service 'MicroOtter'.");
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (exe, config_path, data_dir);
-        Err("service installation is supported on Linux (systemd) and Windows only".to_string())
-    }
-}
-
-fn cmd_uninstall() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let unit_path = Path::new("/etc/systemd/system/micro-otter.service");
-        let _ = std::process::Command::new("systemctl")
-            .args(["disable", "--now", "micro-otter.service"])
-            .status();
-        if unit_path.exists() {
-            fs::remove_file(unit_path).map_err(|e| {
-                format!(
-                    "failed to remove systemd unit '{}' (run with root/sudo privileges): {e}",
-                    unit_path.display()
-                )
-            })?;
-        }
-        let _ = std::process::Command::new("systemctl")
-            .arg("daemon-reload")
-            .status();
-        println!("Uninstalled systemd service 'micro-otter.service'.");
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("sc.exe")
-            .args(["stop", "MicroOtter"])
-            .status();
-        let status = std::process::Command::new("sc.exe")
-            .args(["delete", "MicroOtter"])
-            .status()
-            .map_err(|e| format!("failed to run sc.exe (run as Administrator): {e}"))?;
-        if !status.success() {
-            return Err(
-                "sc.exe delete MicroOtter failed (ensure Administrator privileges)".to_string(),
-            );
-        }
-        println!("Uninstalled Windows service 'MicroOtter'.");
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        Err("service uninstallation is supported on Linux (systemd) and Windows only".to_string())
     }
 }
 

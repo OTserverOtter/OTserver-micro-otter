@@ -175,7 +175,9 @@ pub async fn collect_inventory(
         id: options.agent_id,
     };
 
-    collect_inventory_internal(Arc::new(config), agent_info, options.collector_timeout).await
+    collect_inventory_internal(Arc::new(config), agent_info, options.collector_timeout)
+        .await
+        .map(|(document, _)| document)
 }
 
 /// Runs a single bounded in-process inventory collection pass using an explicit [`Config`] and
@@ -184,6 +186,16 @@ pub async fn collect_inventory_with_config(
     config: Arc<Config>,
     agent_id: Uuid,
 ) -> Result<InventoryDocument, CollectError> {
+    collect_inventory_with_status(config, agent_id)
+        .await
+        .map(|(document, _)| document)
+}
+
+/// Returns the one-shot inventory and collector details from the same snapshot.
+pub async fn collect_inventory_with_status(
+    config: Arc<Config>,
+    agent_id: Uuid,
+) -> Result<(InventoryDocument, crate::StatusResponse), CollectError> {
     let agent_info = AgentInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         id: agent_id,
@@ -195,7 +207,7 @@ async fn collect_inventory_internal(
     config: Arc<Config>,
     agent_info: AgentInfo,
     collector_timeout: Duration,
-) -> Result<InventoryDocument, CollectError> {
+) -> Result<(InventoryDocument, crate::StatusResponse), CollectError> {
     config.validate()?;
 
     let evaluator = SourceEvaluator::new(config.commands.clone());
@@ -240,5 +252,5 @@ async fn collect_inventory_internal(
     cache.refresh_overrides().await;
     let snapshot = cache.snapshot().await;
     let doc: InventoryDocument = serde_json::from_value(snapshot.document.clone())?;
-    Ok(doc)
+    Ok((doc, snapshot.status_response.clone()))
 }

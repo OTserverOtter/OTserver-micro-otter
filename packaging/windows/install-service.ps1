@@ -4,14 +4,13 @@
     Installs and registers the OTserver Micro-Otter Windows service.
 .DESCRIPTION
     Creates C:\Program Files\Micro-Otter\ and C:\ProgramData\Micro-Otter\{tls,secrets},
-    copies the micro-otter.exe binary and default configuration (if not present),
-    applies restricted NTFS ACLs (SYSTEM and Administrators only on secrets/tls),
-    and registers/starts the MicroOtter Windows service.
+    copies the binary and initial configuration, protects service data, and
+    invokes the CLI installer before starting the MicroOtter service.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$BinaryPath = (Join-Path $PSScriptRoot "..\..\target\release\micro-otter.exe"),
+    [string]$BinaryPath,
 
     [Parameter(Mandatory = $false)]
     [string]$ConfigSource = (Join-Path $PSScriptRoot "..\..\examples\default.json"),
@@ -20,34 +19,35 @@ param(
     [string]$ServiceName = "MicroOtter",
 
     [Parameter(Mandatory = $false)]
-    [switch]$NoStart
+    [switch]$NoStart,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = "C:\Program Files\Micro-Otter"
-$DataDir    = "C:\ProgramData\Micro-Otter"
+$InstallDir = Join-Path $env:ProgramFiles "Micro-Otter"
+$DataDir    = Join-Path $env:ProgramData "Micro-Otter"
 $TlsDir     = Join-Path $DataDir "tls"
 $SecretsDir = Join-Path $DataDir "secrets"
 $TargetExe  = Join-Path $InstallDir "micro-otter.exe"
 $TargetCfg  = Join-Path $DataDir "config.json"
 
-if (-not (Test-Path -LiteralPath $BinaryPath)) {
+if (-not $BinaryPath) {
+    $BinaryPath = Join-Path $PSScriptRoot "..\..\micro-otter.exe"
+    if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+        $BinaryPath = Join-Path $PSScriptRoot "..\..\target\release\micro-otter.exe"
+    }
+}
+if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
     throw "Binary not found at '$BinaryPath'. Build with 'cargo build --release' or pass -BinaryPath."
 }
 
-# Create directories
-foreach ($dir in @($InstallDir, $DataDir, $TlsDir, $SecretsDir)) {
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-}
-
-# Helper to lock down sensitive directories to SYSTEM + Administrators only
 function Set-RestrictedAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetAccessRuleProtection($true, $false) # Disable inheritance, remove inherited rules
+    $acl.SetAccessRuleProtection($true, $false)
     $systemSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18") # NT AUTHORITY\SYSTEM
     $adminSid  = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544") # BUILTIN\Administrators
     $flags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
@@ -58,12 +58,26 @@ function Set-RestrictedAcl {
 
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, $full, $flags, $prop, $allow)))
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, $full, $flags, $prop, $allow)))
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    $acl.SetOwner($adminSid)
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected an ordinary directory at '$Path'."
+        }
+        $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier])
+        if ($owner -ne $systemSid -and $owner -ne $adminSid -and
+            $owner -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User) {
+            throw "Expected SYSTEM or Administrators to own '$Path'."
+        }
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    } else {
+        if ($PSVersionTable.PSEdition -eq "Core") {
+            [IO.FileSystemAclExtensions]::CreateDirectory([IO.DirectoryInfo]::new($Path), $acl) | Out-Null
+        } else {
+            [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null
+        }
+    }
 }
-
-Set-RestrictedAcl -Path $DataDir
-Set-RestrictedAcl -Path $TlsDir
-Set-RestrictedAcl -Path $SecretsDir
 
 # Stop existing service if running before replacing binary
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -73,32 +87,37 @@ if ($existing -and $existing.Status -ne "Stopped") {
     $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
 }
 
-Copy-Item -LiteralPath $BinaryPath -Destination $TargetExe -Force
+Set-RestrictedAcl -Path $InstallDir
+Set-RestrictedAcl -Path $DataDir
+Set-RestrictedAcl -Path $TlsDir
+Set-RestrictedAcl -Path $SecretsDir
+
+foreach ($file in @($TargetExe, $TargetCfg, (Join-Path $DataDir "agent-id"), (Join-Path $DataDir "password"),
+                    (Join-Path $TlsDir "server.crt.pem"), (Join-Path $TlsDir "server.key.pem"))) {
+    if ((Test-Path -LiteralPath $file) -and
+        ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected an ordinary file at '$file'."
+    }
+}
+
+if ((Resolve-Path -LiteralPath $BinaryPath).Path -ne $TargetExe) {
+    Copy-Item -LiteralPath $BinaryPath -Destination $TargetExe -Force
+}
 
 if (-not (Test-Path -LiteralPath $TargetCfg)) {
     if (Test-Path -LiteralPath $ConfigSource) {
         Copy-Item -LiteralPath $ConfigSource -Destination $TargetCfg -Force
         Write-Host "Installed default configuration to '$TargetCfg'."
-    } else {
-        Write-Warning "Default configuration source '$ConfigSource' not found; create '$TargetCfg' before starting the service."
     }
 }
 
-$binCommand = "`"$TargetExe`" serve --config `"$TargetCfg`""
-
-if (-not $existing) {
-    New-Service -Name $ServiceName `
-        -BinaryPathName $binCommand `
-        -DisplayName "OTserver Micro-Otter Inventory Agent" `
-        -Description "Standalone read-only endpoint inventory agent serving deterministic JSON over post-quantum TLS 1.3." `
-        -StartupType Automatic | Out-Null
-
-    # Configure automatic recovery on failure
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
-    Write-Host "Registered Windows service '$ServiceName'."
-} else {
-    & sc.exe config $ServiceName binPath= $binCommand start= auto | Out-Null
-    Write-Host "Updated existing Windows service '$ServiceName'."
+$installArgs = @("install", "--service-name", $ServiceName, "--config", $TargetCfg, "--data-dir", $DataDir)
+if ($NonInteractive) {
+    $installArgs += "--non-interactive"
+}
+& $TargetExe @installArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install service '$ServiceName' (micro-otter exit code $LASTEXITCODE)."
 }
 
 if (-not $NoStart) {

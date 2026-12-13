@@ -31,6 +31,8 @@
 #![forbid(unsafe_code)]
 
 pub mod inventory;
+#[cfg(any(feature = "client", feature = "collect"))]
+mod protocol;
 pub mod schema;
 
 #[cfg(any(feature = "client", feature = "server"))]
@@ -89,7 +91,9 @@ pub use crate::collect::{
     collect_inventory_with_config,
 };
 #[cfg(feature = "collect")]
-pub use crate::config::{AuthMode, Config, ConfigError, ResolvedPaths};
+pub use crate::config::{Config, ConfigError, ResolvedPaths};
+#[cfg(any(feature = "client", feature = "collect"))]
+pub use crate::protocol::AuthMode;
 
 // Remote PQ-TLS HTTPS client re-exports (`feature = "client"`).
 #[cfg(feature = "client")]
@@ -100,6 +104,4 @@ pub use crate::client::{
 
 // Embedded agent & server lifecycle re-exports (`feature = "server"`).
 #[cfg(feature = "server")]
-pub use crate::app::{
-    AppError, DoctorReport, InitOptions, InitResult, InitSecurity, RunningAgent,
-};
+pub use crate::app::{AppError, DoctorReport, InitOptions, InitResult, InitSecurity, RunningAgent};
