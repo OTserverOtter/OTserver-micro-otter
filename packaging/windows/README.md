@@ -28,6 +28,9 @@ redirected or user-writable executable paths. The default configuration and data
 Installation and service startup reject reparse points or replaceable ancestors in config and data
 paths. Custom data and config directories must be pre-created with private permissions for trusted
 system principals.
+Configured password, server certificate, private key, and client CA files must use absolute local
+paths and be protected from replacement, including when stored outside ProgramData. Only trusted
+system principals may access password and private key files.
 
 Optional parameters:
 - `-BinaryPath <path>`: Path to `micro-otter.exe`
@@ -95,7 +98,8 @@ the service. Reapply the desired startup type and start the service after an MSI
 
 Run `.\packaging\windows\test-service-paths.ps1` in elevated Windows PowerShell to check the stock
 ProgramData path, a custom path with a create-only ancestor, an ancestor granting child deletion,
-and a junction. The test uses a disposable directory and does not register a service.
+a junction, and external credential paths. The test uses a disposable directory and does not
+register a service.
 
 On a Windows test host, run the direct installer from a temporary directory, then use
 `sc.exe qc MicroOtter` to check that `BINARY_PATH_NAME` points to the Program Files copy. Check

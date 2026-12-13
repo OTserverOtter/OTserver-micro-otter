@@ -19,6 +19,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use super::{Config, ResolvedPaths, SetupPassword, init_options, init_tracing, runtime};
 use micro_otter::app::{init_installation_with_options, start_agent};
+use micro_otter::config::ConfigError;
 
 pub const DEFAULT_NAME: &str = "MicroOtter";
 const SERVICE_NOT_FOUND: i32 = 1060;
@@ -66,7 +67,6 @@ fn service_main(_: Vec<OsString>) {
         let result = runtime.block_on(async {
             let agent = timeout(Duration::from_secs(20), async {
                 check_service_data(paths, true).await?;
-                Config::from_file(&paths.config_path).map_err(|e| e.to_string())?;
                 start_agent(paths).await.map_err(|e| e.to_string())
             })
             .await
@@ -225,6 +225,54 @@ async fn check_service_data(paths: &ResolvedPaths, check_only: bool) -> Result<(
         );
     if !run_install_script(command).await? {
         return Err("Windows service config and data require private directories and ordinary local paths with protected parents".into());
+    }
+    let config = match Config::from_file(&paths.config_path) {
+        Ok(config) => config,
+        Err(ConfigError::Io { source, .. })
+            if !check_only && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    check_service_credentials(&config).await
+}
+
+async fn check_service_credentials(config: &Config) -> Result<(), String> {
+    let files = [
+        (
+            "MICRO_OTTER_SERVICE_PASSWORD_FILE",
+            &config.authentication.password_file,
+        ),
+        (
+            "MICRO_OTTER_SERVICE_CERT_FILE",
+            &config.tls.certificate_file,
+        ),
+        ("MICRO_OTTER_SERVICE_KEY_FILE", &config.tls.private_key_file),
+        (
+            "MICRO_OTTER_SERVICE_CLIENT_CA_FILE",
+            &config.tls.client_ca_file,
+        ),
+    ];
+    if files.iter().all(|(_, path)| path.is_none()) {
+        return Ok(());
+    }
+
+    let mut command = install_script(include_str!(
+        "../packaging/windows/protect-service-credentials.ps1"
+    ))?;
+    for (name, path) in files {
+        if let Some(path) = path {
+            if path.as_os_str().is_empty() {
+                return Err("Windows service credential file paths cannot be empty".into());
+            }
+            command.env(name, path);
+        } else {
+            command.env_remove(name);
+        }
+    }
+    if !run_install_script(command).await? {
+        return Err("Windows service credential files must be ordinary absolute local files with protected parents; password and private key files must be private".into());
     }
     Ok(())
 }
