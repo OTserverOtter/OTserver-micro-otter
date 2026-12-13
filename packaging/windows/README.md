@@ -74,7 +74,7 @@ wix build packaging\windows\micro-otter.wxs `
     -ext WixToolset.UI.wixext `
     -arch x64 `
     -d ProductVersion=0.2.3 `
-    -d BinaryPath=..\..\target\release\micro-otter.exe `
+    -d BinaryPath=target\release\micro-otter.exe `
     -o target\release\micro-otter-v0.2.3-windows-x86_64.msi
 ```
 

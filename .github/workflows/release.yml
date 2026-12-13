@@ -271,17 +271,17 @@ jobs:
             TARBALL="dist-tarballs/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}.tar.gz"
             EXTRACT_DIR="$(mktemp -d)"
             tar -xzf "${TARBALL}" -C "${EXTRACT_DIR}"
-            BIN_PATH="${EXTRACT_DIR}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}/micro-otter"
-            chmod 0755 "${BIN_PATH}"
+            mkdir -p target/release
+            install -m 0755 "${EXTRACT_DIR}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}/micro-otter" target/release/micro-otter
 
             DEB_OUT="${ABS_DIST}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}.deb"
             RPM_OUT="${ABS_DIST}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}.rpm"
 
             (
               cd packaging/linux
-              BINARY_PATH="${BIN_PATH}" ARCH="${NFPM_ARCH}" VERSION="${PACKAGE_VERSION}" \
+              ARCH="${NFPM_ARCH}" VERSION="${PACKAGE_VERSION}" \
                 nfpm package --config nfpm.yaml --packager deb --target "${DEB_OUT}"
-              BINARY_PATH="${BIN_PATH}" ARCH="${NFPM_ARCH}" VERSION="${PACKAGE_VERSION}" \
+              ARCH="${NFPM_ARCH}" VERSION="${PACKAGE_VERSION}" \
                 nfpm package --config nfpm.yaml --packager rpm --target "${RPM_OUT}"
             )
 
@@ -383,7 +383,7 @@ jobs:
             -ext WixToolset.UI.wixext `
             -arch x64 `
             -d "ProductVersion=$($env:MSI_VERSION)" `
-            -d "BinaryPath=..\..\target\x86_64-pc-windows-msvc\release\micro-otter.exe" `
+            -d "BinaryPath=target\x86_64-pc-windows-msvc\release\micro-otter.exe" `
             -o $msiPath
           Get-Item $msiPath | Select-Object Name, Length
 

@@ -1,7 +1,7 @@
 name: micro-otter
-arch: "${ARCH:-amd64}"
+arch: "${ARCH}"
 platform: linux
-version: "${VERSION:-0.1.0}"
+version: "${VERSION}"
 section: admin
 priority: optional
 maintainer: "OTserver Maintainers <maintainers@otserver.org>"
@@ -24,7 +24,7 @@ rpm:
   group: System Environment/Daemons
 
 contents:
-  - src: "${BINARY_PATH:-../../target/release/micro-otter}"
+  - src: ../../target/release/micro-otter
     dst: /usr/local/bin/micro-otter
     file_info:
       mode: 0755

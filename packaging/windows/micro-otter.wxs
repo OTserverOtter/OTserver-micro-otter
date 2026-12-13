@@ -3,7 +3,7 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
   <?ifndef BinaryPath ?>
-    <?define BinaryPath = "..\..\target\release\micro-otter.exe" ?>
+    <?define BinaryPath = "target\release\micro-otter.exe" ?>
   <?endif?>
 
   <Package Name="OTserver Micro-Otter"
@@ -79,7 +79,7 @@
 
       <Component Id="LicenseFile" Guid="C1E9B4A2-3D58-4F92-8B11-7E4C2D6A9F02">
         <File Id="LicenseTxt"
-              Source="..\..\LICENSE"
+              Source="LICENSE"
               Name="LICENSE.txt"
               KeyPath="yes" />
       </Component>
