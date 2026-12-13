@@ -173,6 +173,20 @@ async fn client_none_mode_with_fingerprint_pinning_accepts_match_and_rejects_mis
         Some("otter-node-01")
     );
 
+    // 1b. Unpinned ML-DSA-65 trust succeeds against self-signed PQ-TLS 1.3 server without a pin
+    let unpinned_client = MicroOtterClient::new(MicroOtterClientConfig::new(
+        "127.0.0.1",
+        port,
+        ClientTrustPolicy::AcceptAnyMlDsa65,
+        ClientAuth::None,
+    ))
+    .expect("build unpinned ML-DSA-65 client");
+    let unpinned_all = unpinned_client
+        .fetch_all(None, None)
+        .await
+        .expect("unpinned fetch_all");
+    assert!(matches!(unpinned_all, FetchOutcome::Modified { .. }));
+
     let status = good_client.fetch_status().await.expect("fetch_status");
     assert_eq!(status.schema_version, 1);
 

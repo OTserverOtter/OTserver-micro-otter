@@ -62,37 +62,67 @@ Pass `-PurgeData` to also remove `C:\ProgramData\Micro-Otter\`.
 
 ## Building the WiX v4 MSI Installer
 
-Requires the [WiX Toolset v4](https://wixtoolset.org/) CLI (`wix`) and the `WixToolset.Util.wixext` extension:
+Requires the [WiX Toolset v4](https://wixtoolset.org/) CLI (`wix`) and the `WixToolset.Util.wixext`
+and `WixToolset.UI.wixext` extensions:
 
 ```powershell
 cargo build --release
-wix extension add WixToolset.Util.wixext
+wix extension add -g WixToolset.Util.wixext/4.0.5
+wix extension add -g WixToolset.UI.wixext/4.0.5
 wix build packaging\windows\micro-otter.wxs `
     -ext WixToolset.Util.wixext `
-    -d ProductVersion=0.1.0 `
-    -o target\release\micro-otter-0.1.0-x64.msi
+    -ext WixToolset.UI.wixext `
+    -arch x64 `
+    -d ProductVersion=0.2.3 `
+    -d BinaryPath=..\..\target\release\micro-otter.exe `
+    -o target\release\micro-otter-v0.2.3-windows-x86_64.msi
 ```
 
-### Silent MSI Install / Uninstall
+### Interactive MSI Installation
+
+Double-click the `.msi` package (or run `msiexec /i micro-otter-<tag>-windows-x86_64.msi`) to launch
+the setup wizard. The **Security & Authentication Configuration** screen lets you configure any of
+the supported security modes before initialization:
+
+- **Password authentication (`password`, default)**: defaults to username `otter` and requires entering
+  and confirming a custom password.
+- **Mutual Post-Quantum TLS (`mtls_pq`)**: requires the path to the client CA PEM file (for example
+  `C:\ProgramData\Micro-Otter\tls\client-ca.pem`).
+- **None (`none`)**: unauthenticated evaluation mode (not recommended for production).
+
+During a fresh install, the MSI secures `C:\ProgramData\Micro-Otter`, runs `micro-otter.exe init` to
+create `config.json`, `agent-id`, credentials (if applicable), and the self-signed ML-DSA-65 TLS
+certificate, registers `MicroOtter` for automatic startup, and starts the service (unless unchecked).
+MSI upgrades preserve the existing configuration, agent UUID, and TLS material.
+
+### Silent / CLI MSI Install & Uninstall
+
+All security modes can be configured from the command line using public MSI properties:
+
+| Property | Default | Description |
+|---|---|---|
+| `AUTH_MODE` | `password` | Security mode: `password`, `mtls_pq`, or `none` |
+| `AUTH_USERNAME` | `otter` | Username for `password` mode |
+| `AUTH_PASSWORD` | *(required in `password` mode)* | Password for `password` mode (marked hidden so MSI logs redact it) |
+| `CLIENT_CA_FILE` | *(required in `mtls_pq` mode)* | Path to client CA PEM file for `mtls_pq` mode |
+| `START_SERVICE` | `1` | Set to `0` to register `MicroOtter` without starting it during install |
 
 ```powershell
-msiexec /i micro-otter-0.1.0-x64.msi /qn
-msiexec /x micro-otter-0.1.0-x64.msi /qn
+# Password mode (default user: otter)
+msiexec /i micro-otter-v0.2.3-windows-x86_64.msi /qn AUTH_PASSWORD="YourStrongPassword"
+
+# Password mode with custom username
+msiexec /i micro-otter-v0.2.3-windows-x86_64.msi /qn AUTH_MODE=password AUTH_USERNAME=customuser AUTH_PASSWORD="YourStrongPassword"
+
+# Mutual Post-Quantum TLS (set START_SERVICE=0 if deploying client-ca.pem afterward)
+msiexec /i micro-otter-v0.2.3-windows-x86_64.msi /qn AUTH_MODE=mtls_pq CLIENT_CA_FILE="C:\ProgramData\Micro-Otter\tls\client-ca.pem"
+
+# None (evaluation / low-security mode)
+msiexec /i micro-otter-v0.2.3-windows-x86_64.msi /qn AUTH_MODE=none
+
+# Silent uninstall (preserves C:\ProgramData\Micro-Otter)
+msiexec /x micro-otter-v0.2.3-windows-x86_64.msi /qn
 ```
-
-The MSI registers `MicroOtter` for manual startup so you can set authentication before it first
-listens. From an elevated terminal, run:
-
-```powershell
-$exe = Join-Path $env:ProgramFiles "Micro-Otter\micro-otter.exe"
-$data = Join-Path $env:ProgramData "Micro-Otter"
-& $exe init --config (Join-Path $data "config.json") --data-dir $data
-Set-Service MicroOtter -StartupType Automatic
-Start-Service MicroOtter
-```
-
-In unattended deployments, use `init --password-stdin` or `init --non-interactive` before starting
-the service. Reapply the desired startup type and start the service after an MSI upgrade.
 
 ### Verify the service
 

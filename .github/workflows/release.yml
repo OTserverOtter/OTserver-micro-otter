@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.version.outputs.release_tag }}
+      package_version: ${{ steps.version.outputs.package_version }}
+      msi_version: ${{ steps.version.outputs.msi_version }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
@@ -52,11 +54,15 @@ jobs:
               release_tag = f"v{cargo_version}-dryrun"
               is_prerelease = "true"
 
+          msi_version = cargo_version.split("-", 1)[0]
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"package_version={cargo_version}\n")
+              fh.write(f"msi_version={msi_version}\n")
               fh.write(f"is_prerelease={is_prerelease}\n")
 
-          print(f"Release tag: {release_tag} (prerelease={is_prerelease})")
+          print(f"Release tag: {release_tag} (version={cargo_version}, msi={msi_version}, prerelease={is_prerelease})")
           PY
 
       - name: Install Rust toolchain
@@ -222,6 +228,83 @@ jobs:
           path: dist/micro-otter-*.tar.gz
           if-no-files-found: error
 
+  package-linux:
+    name: Package Linux DEB & RPM
+    needs: [verify, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: dist-tarballs
+          merge-multiple: true
+
+      - name: Install nFPM and RPM inspection tools
+        run: |
+          NFPM_VERSION="2.41.2"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+
+      - name: Build DEB and RPM packages
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          PACKAGE_VERSION: ${{ needs.verify.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ABS_DIST="$(pwd)/dist"
+
+          for spec in \
+            "linux-x86_64:amd64" \
+            "linux-arm64:arm64" \
+            "linux-armv7:arm7"
+          do
+            ARTIFACT_TARGET="${spec%%:*}"
+            NFPM_ARCH="${spec##*:}"
+            TARBALL="dist-tarballs/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}.tar.gz"
+            EXTRACT_DIR="$(mktemp -d)"
+            tar -xzf "${TARBALL}" -C "${EXTRACT_DIR}"
+            BIN_PATH="${EXTRACT_DIR}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}/micro-otter"
+            chmod 0755 "${BIN_PATH}"
+
+            DEB_OUT="${ABS_DIST}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}.deb"
+            RPM_OUT="${ABS_DIST}/micro-otter-${RELEASE_TAG}-${ARTIFACT_TARGET}.rpm"
+
+            (
+              cd packaging/linux
+              BINARY_PATH="${BIN_PATH}" ARCH="${NFPM_ARCH}" VERSION="${PACKAGE_VERSION}" \
+                nfpm package --config nfpm.yaml --packager deb --target "${DEB_OUT}"
+              BINARY_PATH="${BIN_PATH}" ARCH="${NFPM_ARCH}" VERSION="${PACKAGE_VERSION}" \
+                nfpm package --config nfpm.yaml --packager rpm --target "${RPM_OUT}"
+            )
+
+            echo "=== Verified DEB (${ARTIFACT_TARGET}) ==="
+            dpkg-deb --info "${DEB_OUT}"
+            dpkg-deb --contents "${DEB_OUT}"
+            echo "=== Verified RPM (${ARTIFACT_TARGET}) ==="
+            rpm -qip "${RPM_OUT}"
+            rpm -qlp "${RPM_OUT}"
+
+            rm -rf "${EXTRACT_DIR}"
+          done
+          ls -lh dist/
+
+      - name: Upload Linux DEB and RPM packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-packages
+          path: |
+            dist/micro-otter-*.deb
+            dist/micro-otter-*.rpm
+          if-no-files-found: error
+
   build-windows:
     name: Build (windows-x86_64)
     needs: verify
@@ -279,16 +362,43 @@ jobs:
           Remove-Item $stageDir -Recurse -Force
           Get-Item $zipPath | Select-Object Name, Length
 
-      - name: Upload release archive
+      - name: Install WiX Toolset v4
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          wix --version
+          wix extension add -g WixToolset.Util.wixext/4.0.5
+          wix extension add -g WixToolset.UI.wixext/4.0.5
+
+      - name: Build Windows MSI installer
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          MSI_VERSION: ${{ needs.verify.outputs.msi_version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $msiPath = Join-Path "dist" "micro-otter-$($env:RELEASE_TAG)-windows-x86_64.msi"
+          wix build packaging\windows\micro-otter.wxs `
+            -ext WixToolset.Util.wixext `
+            -ext WixToolset.UI.wixext `
+            -arch x64 `
+            -d "ProductVersion=$($env:MSI_VERSION)" `
+            -d "BinaryPath=..\..\target\x86_64-pc-windows-msvc\release\micro-otter.exe" `
+            -o $msiPath
+          Get-Item $msiPath | Select-Object Name, Length
+
+      - name: Upload release archives and MSI
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64
-          path: dist/micro-otter-*.zip
+          path: |
+            dist/micro-otter-*.zip
+            dist/micro-otter-*.msi
           if-no-files-found: error
 
   publish-release:
     name: Checksums & Publish GitHub Release
-    needs: [verify, build-linux, build-windows]
+    needs: [verify, build-linux, package-linux, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -303,7 +413,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          LC_ALL=C ls -1 micro-otter-*.tar.gz micro-otter-*.zip | sort | xargs sha256sum > SHA256SUMS.txt
+          LC_ALL=C ls -1 micro-otter-*.tar.gz micro-otter-*.zip micro-otter-*.msi micro-otter-*.deb micro-otter-*.rpm | sort | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS.txt artifact
@@ -323,4 +433,7 @@ jobs:
           files: |
             dist/micro-otter-*.tar.gz
             dist/micro-otter-*.zip
+            dist/micro-otter-*.msi
+            dist/micro-otter-*.deb
+            dist/micro-otter-*.rpm
             dist/SHA256SUMS.txt

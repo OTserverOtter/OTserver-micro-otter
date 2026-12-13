@@ -509,3 +509,112 @@ fn cli_nonroot_default_xdg_paths_work_without_flags() {
         "init --global combined with --config must be rejected"
     );
 }
+
+#[test]
+fn cli_init_supports_all_auth_modes() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+    let ca_path = dir.path().join("client-ca.pem");
+
+    // 1. Explicit password mode with custom username
+    let out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+            "--auth-mode",
+            "password",
+            "--username",
+            "custom-otter",
+            "--password",
+            "S3cure!Passw0rd",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init password mode failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg["authentication"]["mode"], "password");
+    assert_eq!(cfg["authentication"]["username"], "custom-otter");
+    assert_eq!(
+        fs::read_to_string(data_dir.join("password"))
+            .unwrap()
+            .trim(),
+        "S3cure!Passw0rd"
+    );
+
+    // 2. Switch to mtls_pq mode
+    let out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+            "--auth-mode",
+            "mtls_pq",
+            "--client-ca-file",
+            ca_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init mtls_pq mode failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg["authentication"]["mode"], "mtls_pq");
+    assert_eq!(cfg["tls"]["client_ca_file"], ca_path.to_str().unwrap());
+    assert!(!data_dir.join("password").exists());
+
+    // 3. Switch to explicit none mode
+    let out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+            "--auth-mode",
+            "none",
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init none mode failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg["authentication"]["mode"], "none");
+
+    // 4. Reject invalid combinations (mtls_pq without client-ca-file, password without secret non-interactively)
+    for bad_args in [
+        vec!["init", "--auth-mode", "mtls_pq"],
+        vec!["init", "--auth-mode", "password", "--non-interactive"],
+        vec!["init", "--auth-mode", "none", "--password", "secret"],
+    ] {
+        let out = micro_otter_bin()
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+            ])
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+}

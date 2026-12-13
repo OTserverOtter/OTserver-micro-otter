@@ -45,22 +45,61 @@ Ready-to-use configuration examples are provided in [`examples/`](examples/):
 
 ## Building & Running
 
-### Prebuilt Release Binaries
+### Prebuilt Release Packages & Binaries
 
-Tagged releases (`vX.Y.Z`) automatically publish standalone release archives and `SHA256SUMS.txt` on GitHub Releases:
+Tagged releases (`vX.Y.Z`) automatically publish installers, native Linux packages, standalone archives, and `SHA256SUMS.txt` on GitHub Releases:
 
-| Archive | Target | Runtime Compatibility |
+| Artifact | Target | Runtime Compatibility / Format |
 |---|---|---|
-| `micro-otter-<tag>-windows-x86_64.zip` | `x86_64-pc-windows-msvc` (`+crt-static`) | Windows 10/11, Server & IoT LTSC — no VC++ Redistributable required |
-| `micro-otter-<tag>-linux-x86_64.tar.gz` | `x86_64-unknown-linux-musl` | Fully static ELF binary — no `glibc` dependency |
-| `micro-otter-<tag>-linux-arm64.tar.gz` | `aarch64-unknown-linux-musl` | Fully static ELF binary — no `glibc` dependency |
-| `micro-otter-<tag>-linux-armv7.tar.gz` | `armv7-unknown-linux-musleabihf` | Fully static ELF binary (hard-float ARMv7) — no `glibc` dependency |
+| `micro-otter-<tag>-windows-x86_64.msi` | `x86_64-pc-windows-msvc` (`+crt-static`) | Windows MSI installer (GUI + silent CLI, initializes config & Windows service) |
+| `micro-otter-<tag>-windows-x86_64.zip` | `x86_64-pc-windows-msvc` (`+crt-static`) | Portable archive — Windows 10/11, Server & IoT LTSC (no VC++ Redistributable required) |
+| `micro-otter-<tag>-linux-x86_64.deb` / `.rpm` | `x86_64-unknown-linux-musl` | APT (`.deb`) and RPM (`.rpm`) packages with systemd unit, sysusers, and tmpfiles |
+| `micro-otter-<tag>-linux-arm64.deb` / `.rpm` | `aarch64-unknown-linux-musl` | APT (`.deb`) and RPM (`.rpm`) packages for 64-bit ARM |
+| `micro-otter-<tag>-linux-armv7.deb` / `.rpm` | `armv7-unknown-linux-musleabihf` | APT (`.deb`) and RPM (`.rpm`) packages for hard-float ARMv7 (`armhf` / `armv7hl`) |
+| `micro-otter-<tag>-linux-{x86_64,arm64,armv7}.tar.gz` | `*-unknown-linux-musl*` | Standalone static ELF binary archives — no `glibc` dependency |
 
 Verify downloads before deploying:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
+
+#### Installing on Linux (APT / RPM)
+
+```bash
+# Debian / Ubuntu (APT)
+sudo apt install ./micro-otter-<tag>-linux-x86_64.deb
+
+# RHEL / Rocky / AlmaLinux / Fedora / SUSE (RPM)
+sudo dnf install ./micro-otter-<tag>-linux-x86_64.rpm
+# or: sudo rpm -Uvh ./micro-otter-<tag>-linux-x86_64.rpm
+
+# Initialize global config, credentials, persistent UUID, and ML-DSA-65 cert, then enable the service
+sudo micro-otter init --global
+sudo systemctl enable --now micro-otter.service
+```
+
+#### Installing on Windows (MSI)
+
+Run `micro-otter-<tag>-windows-x86_64.msi` interactively to choose the security mode (`password` with default user `otter` and a custom password, `mtls_pq`, or `none`), initialize `C:\ProgramData\Micro-Otter\config.json` and TLS material, and register the `MicroOtter` Windows service.
+
+For silent / CLI deployment via `msiexec`:
+
+```powershell
+# Default password mode (username defaults to 'otter')
+msiexec /i micro-otter-<tag>-windows-x86_64.msi /qn AUTH_PASSWORD="YourStrongPassword"
+
+# Password mode with custom username
+msiexec /i micro-otter-<tag>-windows-x86_64.msi /qn AUTH_MODE=password AUTH_USERNAME=customuser AUTH_PASSWORD="YourStrongPassword"
+
+# Mutual Post-Quantum TLS (mtls_pq)
+msiexec /i micro-otter-<tag>-windows-x86_64.msi /qn AUTH_MODE=mtls_pq CLIENT_CA_FILE="C:\ProgramData\Micro-Otter\tls\client-ca.pem"
+
+# Evaluation mode (no authentication)
+msiexec /i micro-otter-<tag>-windows-x86_64.msi /qn AUTH_MODE=none
+```
+
+See [Windows service deployment](packaging/windows/README.md) for all MSI properties and PowerShell scripts.
 
 ### Building from Source
 
@@ -81,8 +120,9 @@ sudo ./target/release/micro-otter init --global
 
 In a terminal, `init` asks you to enter and confirm a password when authentication is unset or
 set to `none`. Input is hidden, the default username is `otter`, and existing password and mTLS
-configurations are preserved. For unattended setup, pipe a UTF-8 password from your secret store
-into `init --password-stdin`. Use `init --non-interactive` to keep the current authentication
+configurations are preserved. You can also select any security mode explicitly via
+`--auth-mode <password|mtls_pq|none>` (with `--username <user>`, `--password-stdin`, or
+`--client-ca-file <path>`). Use `init --non-interactive` to keep the current authentication
 settings or initialize a new configuration in `none` mode. Both cases can still start the agent.
 `serve` requires an existing configuration; run `init` first on a new installation.
 

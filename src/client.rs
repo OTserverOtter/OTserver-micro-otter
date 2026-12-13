@@ -118,6 +118,13 @@ pub enum ClientTrustPolicy {
     ///
     /// Accepts either colon-separated (`aa:bb:...`) or plain 64-character hex (case-insensitive).
     PinnedFingerprint { sha256_hex: String },
+    /// Accept any valid, in-window ML-DSA-65 server certificate without a CA bundle or
+    /// pre-configured fingerprint pin.
+    ///
+    /// Still enforces mandatory TLS 1.3 with `X25519MLKEM768` key exchange, validates the
+    /// server leaf certificate's ML-DSA-65 OID and validity window, verifies the TLS 1.3
+    /// handshake signature using `ML-DSA-65` only, and rejects TLS 1.2 unconditionally.
+    AcceptAnyMlDsa65,
 }
 
 /// Client authentication credentials for [`MicroOtterClient`].
@@ -218,6 +225,14 @@ pub enum FetchOutcome<T> {
     Modified { data: T, etag: Option<String> },
     /// Server returned `304 Not Modified` matching the supplied `If-None-Match` ETag.
     NotModified { etag: Option<String> },
+}
+
+/// Validated `GET /` root identification and advertised security requirements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootDiscovery {
+    pub root: RootIdentification,
+    /// Advertised authentication mode from `micro-otter-auth-mode`, or `None` for legacy agents.
+    pub auth_mode: Option<AuthMode>,
 }
 
 /// Mandatory Post-Quantum TLS 1.3 client for OTserver Micro-Otter endpoints.
@@ -356,16 +371,23 @@ impl MicroOtterClient {
         }
     }
 
-    /// Reads the server's authentication requirement without sending a Basic authorization header.
-    /// `None` means a legacy agent did not advertise security requirements.
-    pub async fn fetch_auth_requirement(&self) -> Result<Option<AuthMode>, ClientError> {
+    /// Reads the server's root identification and advertised authentication requirement without
+    /// sending a Basic authorization header. `auth_mode: None` means a legacy agent did not
+    /// advertise security requirements.
+    pub async fn fetch_root_discovery(&self) -> Result<RootDiscovery, ClientError> {
         let RawFetchResponse::Ok { body, headers, .. } = self.send_get("/", None, false).await?
         else {
             return Err(ClientError::Http(
                 "unexpected 304 Not Modified without If-None-Match".into(),
             ));
         };
-        parse_auth_requirement(&body, &headers)
+        parse_root_discovery(&body, &headers)
+    }
+
+    /// Reads the server's authentication requirement without sending a Basic authorization header.
+    /// `None` means a legacy agent did not advertise security requirements.
+    pub async fn fetch_auth_requirement(&self) -> Result<Option<AuthMode>, ClientError> {
+        Ok(self.fetch_root_discovery().await?.auth_mode)
     }
 
     /// Fetches `GET /api/v1/all` (optionally filtered by `include` sections and/or conditional
@@ -603,10 +625,7 @@ enum RawFetchResponse {
     },
 }
 
-fn parse_auth_requirement(
-    body: &[u8],
-    headers: &HeaderMap,
-) -> Result<Option<AuthMode>, ClientError> {
+fn parse_root_discovery(body: &[u8], headers: &HeaderMap) -> Result<RootDiscovery, ClientError> {
     let root: RootIdentification = serde_json::from_slice(body)?;
     if root.schema != ROOT_SCHEMA_NAME
         || root.schema_version != INVENTORY_SCHEMA_VERSION
@@ -622,20 +641,30 @@ fn parse_auth_requirement(
     let mode = headers.get_all(AUTH_MODE_HEADER);
     let mut mode = mode.iter();
     let invalid = || ClientError::Http("invalid Micro-Otter root security requirements".into());
-    match (encryption.next(), mode.next()) {
-        (None, None) => Ok(None),
+    let auth_mode = match (encryption.next(), mode.next()) {
+        (None, None) => None,
         (Some(encrypted), Some(auth))
             if encrypted == PQ_TLS_13 && encryption.next().is_none() && mode.next().is_none() =>
         {
             match auth.to_str().ok() {
-                Some("none") => Ok(Some(AuthMode::None)),
-                Some("password") => Ok(Some(AuthMode::Password)),
-                Some("mtls_pq") => Ok(Some(AuthMode::MtlsPq)),
-                _ => Err(invalid()),
+                Some("none") => Some(AuthMode::None),
+                Some("password") => Some(AuthMode::Password),
+                Some("mtls_pq") => Some(AuthMode::MtlsPq),
+                _ => return Err(invalid()),
             }
         }
-        _ => Err(invalid()),
-    }
+        _ => return Err(invalid()),
+    };
+
+    Ok(RootDiscovery { root, auth_mode })
+}
+
+#[cfg(test)]
+fn parse_auth_requirement(
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<Option<AuthMode>, ClientError> {
+    Ok(parse_root_discovery(body, headers)?.auth_mode)
 }
 
 #[cfg(test)]
@@ -804,7 +833,23 @@ fn build_client_tls_config(
         }
         ClientTrustPolicy::PinnedFingerprint { sha256_hex } => {
             let expected_sha256 = parse_sha256_fingerprint(sha256_hex)?;
-            let verifier = Arc::new(PinnedMlDsa65Verifier { expected_sha256 });
+            let verifier = Arc::new(MlDsa65Verifier {
+                expected_sha256: Some(expected_sha256),
+            });
+            let with_verifier = builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier);
+            match client_auth {
+                Some((certs, key)) => with_verifier
+                    .with_client_auth_cert(certs, key)
+                    .map_err(|e| ClientError::Tls(e.to_string()))?,
+                None => with_verifier.with_no_client_auth(),
+            }
+        }
+        ClientTrustPolicy::AcceptAnyMlDsa65 => {
+            let verifier = Arc::new(MlDsa65Verifier {
+                expected_sha256: None,
+            });
             let with_verifier = builder
                 .dangerous()
                 .with_custom_certificate_verifier(verifier);
@@ -825,13 +870,13 @@ fn build_client_tls_config(
 
 /// Custom TLS 1.3 certificate verifier that:
 /// 1. Validates the peer leaf certificate is a valid, in-window ML-DSA-65 X.509 certificate.
-/// 2. Compares the leaf certificate's SHA-256 digest against the pinned fingerprint in
+/// 2. Optionally compares the leaf certificate's SHA-256 digest against a pinned fingerprint in
 ///    constant time (`subtle::ConstantTimeEq`).
 /// 3. Cryptographically verifies the TLS 1.3 handshake signature using `ML-DSA-65` ONLY.
 /// 4. Rejects TLS 1.2 unconditionally.
 #[derive(Debug)]
-struct PinnedMlDsa65Verifier {
-    expected_sha256: [u8; 32],
+struct MlDsa65Verifier {
+    expected_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -845,7 +890,7 @@ impl fmt::Display for PinVerificationError {
 
 impl std::error::Error for PinVerificationError {}
 
-impl ServerCertVerifier for PinnedMlDsa65Verifier {
+impl ServerCertVerifier for MlDsa65Verifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -861,16 +906,18 @@ impl ServerCertVerifier for PinnedMlDsa65Verifier {
             )))
         })?;
 
-        // 2. Constant-time SHA-256 fingerprint pin check.
-        let actual = Sha256::digest(end_entity.as_ref());
-        let matches: bool = actual.as_slice().ct_eq(&self.expected_sha256).into();
-        if !matches {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Other(OtherError(Arc::new(PinVerificationError(
-                    "peer certificate SHA-256 fingerprint does not match pinned fingerprint"
-                        .to_string(),
-                )))),
-            ));
+        // 2. Constant-time SHA-256 fingerprint pin check when pinned.
+        if let Some(expected_sha256) = self.expected_sha256 {
+            let actual = Sha256::digest(end_entity.as_ref());
+            let matches: bool = actual.as_slice().ct_eq(&expected_sha256).into();
+            if !matches {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Other(OtherError(Arc::new(PinVerificationError(
+                        "peer certificate SHA-256 fingerprint does not match pinned fingerprint"
+                            .to_string(),
+                    )))),
+                ));
+            }
         }
 
         Ok(ServerCertVerified::assertion())

@@ -10,7 +10,7 @@ use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 #[cfg(unix)]
 use tracing::error;
 use tracing::{info, warn};
@@ -123,14 +123,31 @@ enum Commands {
     Version,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliAuthMode {
+    None,
+    Password,
+    #[value(name = "mtls_pq", alias = "mtls-pq")]
+    MtlsPq,
+}
+
 #[derive(Args)]
 struct SetupPassword {
+    /// Authentication mode to configure (password, mtls_pq, or none).
+    #[arg(long, value_enum, value_name = "MODE")]
+    auth_mode: Option<CliAuthMode>,
+    /// Username for password authentication (defaults to 'otter').
+    #[arg(long, value_name = "USERNAME")]
+    username: Option<String>,
     /// Set a password from the command line (prefer --password-stdin for automation).
     #[arg(long, value_name = "PASSWORD", conflicts_with = "password_stdin")]
     password: Option<String>,
     /// Set a password from the first line of standard input.
     #[arg(long, conflicts_with = "password")]
     password_stdin: bool,
+    /// Client CA PEM file path for mutual post-quantum TLS (mtls_pq).
+    #[arg(long, value_name = "PATH")]
+    client_ca_file: Option<PathBuf>,
     /// Skip the terminal prompt and retain existing authentication (or start with none).
     #[arg(long)]
     non_interactive: bool,
@@ -291,53 +308,152 @@ fn format_global_permission_hint(err: &AppError, global: bool) -> String {
     }
 }
 
-fn init_options(config_path: &Path, args: SetupPassword) -> Result<InitOptions, String> {
-    let password = if let Some(password) = args.password {
-        password
-    } else if args.password_stdin {
-        let stdin = io::stdin();
-        if stdin.is_terminal() {
-            return Err("use init without --password-stdin for a hidden terminal prompt".into());
-        }
-        let mut line = Vec::new();
-        use io::Read;
-        stdin
-            .lock()
-            .take(8193)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| format!("failed to read password from stdin: {e}"))?;
-        if line.len() > 8192 {
-            return Err("password input exceeds 8192 bytes".into());
-        }
-        String::from_utf8(line)
-            .map_err(|_| "password input must be UTF-8".to_string())?
-            .trim_end_matches(['\r', '\n'])
-            .to_string()
-    } else if !args.non_interactive
-        && io::stdin().is_terminal()
-        && config_auth_mode(config_path)? == AuthMode::None
-    {
-        let password = rpassword::prompt_password("Set Micro-Otter password: ")
-            .map_err(|e| format!("failed to read password from terminal: {e}"))?;
-        let confirmation = rpassword::prompt_password("Confirm Micro-Otter password: ")
-            .map_err(|e| format!("failed to read confirmation from terminal: {e}"))?;
-        if password != confirmation {
-            return Err("passwords do not match".into());
-        }
-        password
-    } else {
-        return Ok(InitOptions::default());
-    };
+fn read_password_from_stdin() -> Result<String, String> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err("use init without --password-stdin for a hidden terminal prompt".into());
+    }
+    let mut line = Vec::new();
+    use io::Read;
+    stdin
+        .lock()
+        .take(8193)
+        .read_until(b'\n', &mut line)
+        .map_err(|e| format!("failed to read password from stdin: {e}"))?;
+    if line.len() > 8192 {
+        return Err("password input exceeds 8192 bytes".into());
+    }
+    Ok(String::from_utf8(line)
+        .map_err(|_| "password input must be UTF-8".to_string())?
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
+}
+
+fn prompt_password_confirmed() -> Result<String, String> {
+    let password = rpassword::prompt_password("Set Micro-Otter password: ")
+        .map_err(|e| format!("failed to read password from terminal: {e}"))?;
+    let confirmation = rpassword::prompt_password("Confirm Micro-Otter password: ")
+        .map_err(|e| format!("failed to read confirmation from terminal: {e}"))?;
+    if password != confirmation {
+        return Err("passwords do not match".into());
+    }
+    Ok(password)
+}
+
+fn validate_password_and_username(
+    password: String,
+    username: Option<String>,
+) -> Result<InitOptions, String> {
     if password.trim().is_empty() || password.contains(['\r', '\n']) {
         return Err("password must be nonempty and contain no line breaks".into());
     }
+    let username = match username {
+        Some(user) => {
+            let trimmed = user.trim();
+            if trimmed.is_empty() {
+                return Err("username must not be empty".into());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     Ok(InitOptions {
         security: InitSecurity::Password {
             password,
-            username: None,
+            username,
             password_file: None,
         },
     })
+}
+
+fn init_options(config_path: &Path, args: SetupPassword) -> Result<InitOptions, String> {
+    match args.auth_mode {
+        Some(CliAuthMode::None) => {
+            if args.password.is_some()
+                || args.password_stdin
+                || args.username.is_some()
+                || args.client_ca_file.is_some()
+            {
+                return Err(
+                    "--auth-mode none cannot be combined with --password, --password-stdin, --username, or --client-ca-file"
+                        .into(),
+                );
+            }
+            Ok(InitOptions {
+                security: InitSecurity::None,
+            })
+        }
+        Some(CliAuthMode::MtlsPq) => {
+            if args.password.is_some() || args.password_stdin || args.username.is_some() {
+                return Err(
+                    "--auth-mode mtls_pq cannot be combined with --password, --password-stdin, or --username"
+                        .into(),
+                );
+            }
+            let Some(client_ca_file) = args.client_ca_file else {
+                return Err("--auth-mode mtls_pq requires --client-ca-file <PATH>".into());
+            };
+            if client_ca_file.as_os_str().is_empty() {
+                return Err("--client-ca-file must not be empty".into());
+            }
+            Ok(InitOptions {
+                security: InitSecurity::MtlsPq { client_ca_file },
+            })
+        }
+        Some(CliAuthMode::Password) => {
+            if args.client_ca_file.is_some() {
+                return Err("--auth-mode password cannot be combined with --client-ca-file".into());
+            }
+            let password = if let Some(password) = args.password {
+                password
+            } else if args.password_stdin {
+                read_password_from_stdin()?
+            } else if !args.non_interactive && io::stdin().is_terminal() {
+                prompt_password_confirmed()?
+            } else {
+                return Err(
+                    "--auth-mode password requires --password or --password-stdin when non-interactive"
+                        .into(),
+                );
+            };
+            validate_password_and_username(password, args.username)
+        }
+        None => {
+            if let Some(client_ca_file) = args.client_ca_file {
+                if args.password.is_some() || args.password_stdin || args.username.is_some() {
+                    return Err(
+                        "--client-ca-file cannot be combined with --password, --password-stdin, or --username"
+                            .into(),
+                    );
+                }
+                if client_ca_file.as_os_str().is_empty() {
+                    return Err("--client-ca-file must not be empty".into());
+                }
+                return Ok(InitOptions {
+                    security: InitSecurity::MtlsPq { client_ca_file },
+                });
+            }
+            let password = if let Some(password) = args.password {
+                password
+            } else if args.password_stdin {
+                read_password_from_stdin()?
+            } else if !args.non_interactive
+                && io::stdin().is_terminal()
+                && config_auth_mode(config_path)? == AuthMode::None
+            {
+                prompt_password_confirmed()?
+            } else {
+                if args.username.is_some() {
+                    return Err(
+                        "--username requires password authentication (--password, --password-stdin, or --auth-mode password)"
+                            .into(),
+                    );
+                }
+                return Ok(InitOptions::default());
+            };
+            validate_password_and_username(password, args.username)
+        }
+    }
 }
 
 fn config_auth_mode(path: &Path) -> Result<AuthMode, String> {

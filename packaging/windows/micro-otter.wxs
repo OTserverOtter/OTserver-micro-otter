@@ -2,6 +2,10 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
+  <?ifndef BinaryPath ?>
+    <?define BinaryPath = "..\..\target\release\micro-otter.exe" ?>
+  <?endif?>
+
   <Package Name="OTserver Micro-Otter"
            Manufacturer="OTserver"
            Version="$(var.ProductVersion)"
@@ -11,9 +15,26 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <!--
+      Public MSI properties for both interactive GUI and unattended CLI installs.
+      Examples:
+        msiexec /i micro-otter.msi /qn AUTH_PASSWORD="YourStrongPassword"
+        msiexec /i micro-otter.msi /qn AUTH_MODE=password AUTH_USERNAME=otter AUTH_PASSWORD="YourStrongPassword"
+        msiexec /i micro-otter.msi /qn AUTH_MODE=mtls_pq CLIENT_CA_FILE="C:\ProgramData\Micro-Otter\tls\client-ca.pem"
+        msiexec /i micro-otter.msi /qn AUTH_MODE=none
+        msiexec /i micro-otter.msi /qn AUTH_PASSWORD="YourStrongPassword" START_SERVICE=0
+    -->
+    <Property Id="AUTH_MODE" Value="password" Secure="yes" />
+    <Property Id="AUTH_USERNAME" Value="otter" Secure="yes" />
+    <Property Id="AUTH_PASSWORD" Secure="yes" Hidden="yes" />
+    <Property Id="AUTH_PASSWORD_CONFIRM" Secure="yes" Hidden="yes" />
+    <Property Id="CLIENT_CA_FILE" Secure="yes" />
+    <Property Id="START_SERVICE" Value="1" Secure="yes" />
+
     <Feature Id="MainFeature" Title="OTserver Micro-Otter Agent" Level="1">
       <ComponentGroupRef Id="ProgramFilesComponents" />
       <ComponentGroupRef Id="ProgramDataComponents" />
+      <ComponentRef Id="MicroOtterServiceStart" />
     </Feature>
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -30,7 +51,7 @@
     <ComponentGroup Id="ProgramFilesComponents" Directory="INSTALLFOLDER">
       <Component Id="MicroOtterBinary" Guid="A7F1D8C2-9E40-4B18-8A65-1C3E9F4D2A01">
         <File Id="MicroOtterExe"
-              Source="..\..\target\release\micro-otter.exe"
+              Source="$(var.BinaryPath)"
               KeyPath="yes" />
 
         <ServiceInstall Id="MicroOtterServiceInstall"
@@ -38,7 +59,7 @@
                         DisplayName="OTserver Micro-Otter Inventory Agent"
                         Description="Standalone read-only endpoint inventory agent serving deterministic JSON over post-quantum TLS 1.3."
                         Type="ownProcess"
-                        Start="demand"
+                        Start="auto"
                         Account="LocalSystem"
                         ErrorControl="normal"
                         Arguments='run-service --config "[DATAFOLDER]config.json" --data-dir "[DATAFOLDER]."'>
@@ -49,7 +70,7 @@
                               ResetPeriodInDays="1" />
         </ServiceInstall>
 
-        <ServiceControl Id="MicroOtterServiceControl"
+        <ServiceControl Id="MicroOtterServiceStopRemove"
                         Name="MicroOtter"
                         Stop="both"
                         Remove="uninstall"
@@ -65,16 +86,10 @@
     </ComponentGroup>
 
     <ComponentGroup Id="ProgramDataComponents">
-      <Component Id="DefaultConfigFile" Directory="DATAFOLDER" NeverOverwrite="yes" Permanent="yes" Guid="D8B2E5F1-7C39-4A64-9D03-5F2A8E1C7B03">
+      <Component Id="DataDirectory" Directory="DATAFOLDER" Permanent="yes" Guid="D8B2E5F1-7C39-4A64-9D03-5F2A8E1C7B03">
         <CreateFolder>
           <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
         </CreateFolder>
-        <File Id="ConfigJson"
-              Source="..\..\examples\default.json"
-              Name="config.json"
-              KeyPath="yes">
-          <PermissionEx Sddl="D:P(A;;FA;;;SY)(A;;FA;;;BA)" />
-        </File>
       </Component>
 
       <Component Id="TlsDirectory" Directory="TLSFOLDER" Permanent="yes" Guid="E4A7C1D9-5B26-4E81-8C44-9A3B7F2E6D04">
@@ -89,5 +104,217 @@
         </CreateFolder>
       </Component>
     </ComponentGroup>
+
+    <!-- Start the service on install when START_SERVICE=1 (default) -->
+    <Component Id="MicroOtterServiceStart"
+               Directory="INSTALLFOLDER"
+               Guid="B2E4F7A1-8C63-4D29-9A15-6E8B3C4D7F06"
+               Condition="START_SERVICE = &quot;1&quot;">
+      <RegistryValue Root="HKLM"
+                     Key="Software\OTserver\Micro-Otter"
+                     Name="AutoStartOnInstall"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+      <ServiceControl Id="MicroOtterServiceStartControl"
+                      Name="MicroOtter"
+                      Start="install"
+                      Wait="yes" />
+    </Component>
+
+    <!-- Validation custom actions (enforced for both GUI and CLI /qn installs) -->
+    <CustomAction Id="FailInvalidAuthMode"
+                  Error="Invalid AUTH_MODE '[AUTH_MODE]'. Supported values are: password, mtls_pq, none." />
+    <CustomAction Id="FailMissingAuthPassword"
+                  Error="Password authentication requires AUTH_PASSWORD to be set (or pass AUTH_MODE=mtls_pq with CLIENT_CA_FILE, or AUTH_MODE=none)." />
+    <CustomAction Id="FailMissingAuthUsername"
+                  Error="Password authentication requires AUTH_USERNAME to be non-empty (default: otter)." />
+    <CustomAction Id="FailMissingClientCaFile"
+                  Error="Mutual PQ-TLS authentication (AUTH_MODE=mtls_pq) requires CLIENT_CA_FILE to be set." />
+
+    <!-- Build the hidden command line for micro-otter.exe init according to AUTH_MODE -->
+    <CustomAction Id="SetInitCmdPassword"
+                  Property="InitMicroOtterConfig"
+                  Value="&quot;[INSTALLFOLDER]micro-otter.exe&quot; --config &quot;[DATAFOLDER]config.json&quot; --data-dir &quot;[DATAFOLDER].&quot; init --auth-mode password --username &quot;[AUTH_USERNAME]&quot; --password &quot;[AUTH_PASSWORD]&quot;"
+                  HideTarget="yes" />
+
+    <CustomAction Id="SetInitCmdMtls"
+                  Property="InitMicroOtterConfig"
+                  Value="&quot;[INSTALLFOLDER]micro-otter.exe&quot; --config &quot;[DATAFOLDER]config.json&quot; --data-dir &quot;[DATAFOLDER].&quot; init --auth-mode mtls_pq --client-ca-file &quot;[CLIENT_CA_FILE]&quot;" />
+
+    <CustomAction Id="SetInitCmdNone"
+                  Property="InitMicroOtterConfig"
+                  Value="&quot;[INSTALLFOLDER]micro-otter.exe&quot; --config &quot;[DATAFOLDER]config.json&quot; --data-dir &quot;[DATAFOLDER].&quot; init --auth-mode none --non-interactive" />
+
+    <CustomAction Id="InitMicroOtterConfig"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  HideTarget="yes"
+                  Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="FailInvalidAuthMode"
+              Before="CostFinalize"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE &lt;&gt; &quot;password&quot; AND AUTH_MODE &lt;&gt; &quot;mtls_pq&quot; AND AUTH_MODE &lt;&gt; &quot;none&quot;" />
+      <Custom Action="FailMissingAuthPassword"
+              Before="CostFinalize"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE = &quot;password&quot; AND NOT AUTH_PASSWORD" />
+      <Custom Action="FailMissingAuthUsername"
+              Before="CostFinalize"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE = &quot;password&quot; AND NOT AUTH_USERNAME" />
+      <Custom Action="FailMissingClientCaFile"
+              Before="CostFinalize"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE = &quot;mtls_pq&quot; AND NOT CLIENT_CA_FILE" />
+
+      <Custom Action="SetInitCmdPassword"
+              Before="InitMicroOtterConfig"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE = &quot;password&quot;" />
+      <Custom Action="SetInitCmdMtls"
+              Before="InitMicroOtterConfig"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE = &quot;mtls_pq&quot;" />
+      <Custom Action="SetInitCmdNone"
+              Before="InitMicroOtterConfig"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND AUTH_MODE = &quot;none&quot;" />
+      <Custom Action="InitMicroOtterConfig"
+              Before="StartServices"
+              Condition="NOT Installed AND NOT REMOVE AND NOT WIX_UPGRADE_DETECTED" />
+    </InstallExecuteSequence>
+
+    <!-- Interactive Installer UI with Security Configuration dialog -->
+    <UI Id="MicroOtterUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="SecurityConfigDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Security &amp; Authentication Configuration" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="320" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="Choose how clients authenticate to Micro-Otter over post-quantum TLS 1.3." />
+
+        <Control Id="AuthModeGroup" Type="RadioButtonGroup" X="20" Y="52" Width="330" Height="54" Property="AUTH_MODE">
+          <RadioButtonGroup Property="AUTH_MODE">
+            <RadioButton Value="password" X="0" Y="0" Width="330" Height="16"
+                         Text="Password authentication (HTTP Basic over PQ-TLS) [Default]" />
+            <RadioButton Value="mtls_pq" X="0" Y="18" Width="330" Height="16"
+                         Text="Mutual Post-Quantum TLS (mTLS with ML-DSA-65 client certificates)" />
+            <RadioButton Value="none" X="0" Y="36" Width="330" Height="16"
+                         Text="None (unauthenticated evaluation mode — not for production)" />
+          </RadioButtonGroup>
+        </Control>
+
+        <!-- Password mode controls -->
+        <Control Id="UsernameLabel" Type="Text" X="25" Y="112" Width="95" Height="15"
+                 Text="Username:"
+                 ShowCondition="AUTH_MODE = &quot;password&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot;" />
+        <Control Id="UsernameEdit" Type="Edit" X="125" Y="110" Width="215" Height="18" Property="AUTH_USERNAME"
+                 ShowCondition="AUTH_MODE = &quot;password&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot;" />
+
+        <Control Id="PasswordLabel" Type="Text" X="25" Y="134" Width="95" Height="15"
+                 Text="Password:"
+                 ShowCondition="AUTH_MODE = &quot;password&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot;" />
+        <Control Id="PasswordEdit" Type="Edit" X="125" Y="132" Width="215" Height="18" Property="AUTH_PASSWORD" Password="yes"
+                 ShowCondition="AUTH_MODE = &quot;password&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot;" />
+
+        <Control Id="ConfirmPasswordLabel" Type="Text" X="25" Y="156" Width="95" Height="15"
+                 Text="Confirm password:"
+                 ShowCondition="AUTH_MODE = &quot;password&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot;" />
+        <Control Id="ConfirmPasswordEdit" Type="Edit" X="125" Y="154" Width="215" Height="18" Property="AUTH_PASSWORD_CONFIRM" Password="yes"
+                 ShowCondition="AUTH_MODE = &quot;password&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot;" />
+
+        <!-- Mutual PQ-TLS mode controls -->
+        <Control Id="ClientCaLabel" Type="Text" X="25" Y="116" Width="320" Height="15"
+                 Text="Client CA PEM file path (must be accessible to LocalSystem):"
+                 ShowCondition="AUTH_MODE = &quot;mtls_pq&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;mtls_pq&quot;" />
+        <Control Id="ClientCaEdit" Type="Edit" X="25" Y="134" Width="320" Height="18" Property="CLIENT_CA_FILE"
+                 ShowCondition="AUTH_MODE = &quot;mtls_pq&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;mtls_pq&quot;" />
+        <Control Id="ClientCaHint" Type="Text" X="25" Y="156" Width="320" Height="24"
+                 Text="Example: C:\ProgramData\Micro-Otter\tls\client-ca.pem. If the CA file is not yet deployed, uncheck 'Start service after installation' below."
+                 ShowCondition="AUTH_MODE = &quot;mtls_pq&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;mtls_pq&quot;" />
+
+        <!-- Unauthenticated mode warning -->
+        <Control Id="NoneWarningText" Type="Text" X="25" Y="118" Width="320" Height="48"
+                 Text="WARNING: Low-security mode disables client authentication. Any host within allowed_networks that supports post-quantum TLS 1.3 can read endpoint inventory without credentials. Restrict server.allowed_networks in C:\ProgramData\Micro-Otter\config.json."
+                 ShowCondition="AUTH_MODE = &quot;none&quot;"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;none&quot;" />
+
+        <!-- Start service checkbox -->
+        <Control Id="StartServiceCheckBox" Type="CheckBox" X="25" Y="184" Width="320" Height="17"
+                 Property="START_SERVICE" CheckBoxValue="1"
+                 Text="Start the MicroOtter Windows service after installation" />
+
+        <!-- Inline validation hints -->
+        <Control Id="ValidationMissingPassword" Type="Text" X="25" Y="206" Width="325" Height="15"
+                 Text="Enter and confirm a custom password to continue."
+                 ShowCondition="AUTH_MODE = &quot;password&quot; AND (NOT AUTH_PASSWORD OR NOT AUTH_PASSWORD_CONFIRM)"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot; OR (AUTH_PASSWORD AND AUTH_PASSWORD_CONFIRM)" />
+        <Control Id="ValidationPasswordMismatch" Type="Text" X="25" Y="206" Width="325" Height="15"
+                 Text="Passwords do not match."
+                 ShowCondition="AUTH_MODE = &quot;password&quot; AND AUTH_PASSWORD AND AUTH_PASSWORD_CONFIRM AND AUTH_PASSWORD &lt;&gt; AUTH_PASSWORD_CONFIRM"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot; OR NOT AUTH_PASSWORD OR NOT AUTH_PASSWORD_CONFIRM OR AUTH_PASSWORD = AUTH_PASSWORD_CONFIRM" />
+        <Control Id="ValidationMissingUsername" Type="Text" X="25" Y="206" Width="325" Height="15"
+                 Text="Username is required (default: otter)."
+                 ShowCondition="AUTH_MODE = &quot;password&quot; AND AUTH_PASSWORD AND AUTH_PASSWORD_CONFIRM AND AUTH_PASSWORD = AUTH_PASSWORD_CONFIRM AND NOT AUTH_USERNAME"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;password&quot; OR AUTH_USERNAME OR NOT AUTH_PASSWORD OR NOT AUTH_PASSWORD_CONFIRM OR AUTH_PASSWORD &lt;&gt; AUTH_PASSWORD_CONFIRM" />
+        <Control Id="ValidationMissingCa" Type="Text" X="25" Y="206" Width="325" Height="15"
+                 Text="Enter the full path to the client CA PEM file to continue."
+                 ShowCondition="AUTH_MODE = &quot;mtls_pq&quot; AND NOT CLIENT_CA_FILE"
+                 HideCondition="AUTH_MODE &lt;&gt; &quot;mtls_pq&quot; OR CLIENT_CA_FILE" />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next"
+                 EnableCondition="AUTH_MODE = &quot;none&quot; OR (AUTH_MODE = &quot;mtls_pq&quot; AND CLIENT_CA_FILE) OR (AUTH_MODE = &quot;password&quot; AND AUTH_USERNAME AND AUTH_PASSWORD AND AUTH_PASSWORD = AUTH_PASSWORD_CONFIRM)"
+                 DisableCondition="(AUTH_MODE = &quot;mtls_pq&quot; AND NOT CLIENT_CA_FILE) OR (AUTH_MODE = &quot;password&quot; AND (NOT AUTH_USERNAME OR NOT AUTH_PASSWORD OR AUTH_PASSWORD &lt;&gt; AUTH_PASSWORD_CONFIRM))" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="SecurityConfigDlg" Order="1" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="(NOT Installed AND WIX_UPGRADE_DETECTED) OR (Installed AND PATCH)" />
+
+      <Publish Dialog="SecurityConfigDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="SecurityConfigDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="SecurityConfigDlg" Order="1" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="(NOT Installed AND WIX_UPGRADE_DETECTED) OR (Installed AND PATCH)" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed AND NOT PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
   </Package>
 </Wix>

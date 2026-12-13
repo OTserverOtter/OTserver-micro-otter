@@ -89,24 +89,48 @@ pub async fn install(paths: &ResolvedPaths, password: SetupPassword) -> Result<(
     } else {
         Config::default()
     };
-    if let InitSecurity::Password { password, .. } = options.security {
-        let secret_path = config.with_file_name(format!(
-            "{}.password",
-            config
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("invalid config filename")?
-        ));
-        trusted_path(&secret_path, false, true)?;
-        cfg.authentication.mode = AuthMode::Password;
-        cfg.authentication.password_file = Some(secret_path.clone());
-        cfg.tls.client_ca_file = None;
-        cfg.validate().map_err(|e| e.to_string())?;
-        write_password_file(&secret_path, &password).map_err(|e| e.to_string())?;
-        group_readable(&secret_path, group.gid.as_raw(), 0o640)?;
-        write_config_file(config, &cfg).map_err(|e| e.to_string())?;
-    } else if !config_exists {
-        write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+    match options.security {
+        InitSecurity::KeepOrNone => {
+            if !config_exists {
+                write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+            }
+        }
+        InitSecurity::None => {
+            cfg.authentication.mode = AuthMode::None;
+            cfg.authentication.password_file = None;
+            cfg.tls.client_ca_file = None;
+            cfg.validate().map_err(|e| e.to_string())?;
+            write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+        }
+        InitSecurity::Password {
+            password, username, ..
+        } => {
+            let secret_path = config.with_file_name(format!(
+                "{}.password",
+                config
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("invalid config filename")?
+            ));
+            trusted_path(&secret_path, false, true)?;
+            cfg.authentication.mode = AuthMode::Password;
+            cfg.authentication.password_file = Some(secret_path.clone());
+            if let Some(user) = username {
+                cfg.authentication.username = user;
+            }
+            cfg.tls.client_ca_file = None;
+            cfg.validate().map_err(|e| e.to_string())?;
+            write_password_file(&secret_path, &password).map_err(|e| e.to_string())?;
+            group_readable(&secret_path, group.gid.as_raw(), 0o640)?;
+            write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+        }
+        InitSecurity::MtlsPq { client_ca_file } => {
+            cfg.authentication.mode = AuthMode::MtlsPq;
+            cfg.authentication.password_file = None;
+            cfg.tls.client_ca_file = Some(client_ca_file);
+            cfg.validate().map_err(|e| e.to_string())?;
+            write_config_file(config, &cfg).map_err(|e| e.to_string())?;
+        }
     }
     group_readable(config, group.gid.as_raw(), 0o640)?;
 

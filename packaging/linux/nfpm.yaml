@@ -17,9 +17,14 @@ depends:
   - systemd
 scripts:
   postinstall: ./postinstall.sh
+  preremove: ./preremove.sh
+  postremove: ./postremove.sh
+
+rpm:
+  group: System Environment/Daemons
 
 contents:
-  - src: ../../target/release/micro-otter
+  - src: "${BINARY_PATH:-../../target/release/micro-otter}"
     dst: /usr/local/bin/micro-otter
     file_info:
       mode: 0755
@@ -57,6 +62,13 @@ contents:
 
   - src: ../../LICENSE
     dst: /usr/share/licenses/micro-otter/LICENSE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: ../../examples/*.json
+    dst: /usr/share/doc/micro-otter/examples/
     file_info:
       mode: 0644
       owner: root
