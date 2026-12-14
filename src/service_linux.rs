@@ -24,6 +24,99 @@ const DATA_DIR: &str = "/var/lib/micro-otter";
 const UNIT: &str = include_str!("../packaging/linux/micro-otter.service");
 const SYSUSERS: &str = include_str!("../packaging/linux/micro-otter.sysusers");
 
+pub fn apply_global_permissions(
+    paths: &ResolvedPaths,
+    password_file: Option<&Path>,
+) -> Result<(), String> {
+    let Some((uid, gid)) = lookup_service_account()? else {
+        return Ok(());
+    };
+    let config_dir = Path::new("/etc/micro-otter");
+    if paths.config_path.parent() == Some(config_dir) {
+        if is_real_dir(config_dir) {
+            group_readable(config_dir, gid, 0o750)?;
+        }
+        if is_real_file(&paths.config_path) {
+            group_readable(&paths.config_path, gid, 0o640)?;
+        }
+    }
+    if paths.data_dir == Path::new(DATA_DIR) {
+        apply_data_dir_permissions(&paths.data_dir, uid, gid)?;
+    }
+    if let Some(pw_path) = password_file {
+        apply_password_permissions_with_account(pw_path, uid, gid)?;
+    }
+    Ok(())
+}
+
+pub fn apply_global_data_dir_permissions(data_dir: &Path) -> Result<(), String> {
+    if data_dir != Path::new(DATA_DIR) {
+        return Ok(());
+    }
+    let Some((uid, gid)) = lookup_service_account()? else {
+        return Ok(());
+    };
+    apply_data_dir_permissions(data_dir, uid, gid)
+}
+
+pub fn apply_global_password_permissions(path: &Path) -> Result<(), String> {
+    let Some((uid, gid)) = lookup_service_account()? else {
+        return Ok(());
+    };
+    apply_password_permissions_with_account(path, uid, gid)
+}
+
+fn lookup_service_account() -> Result<Option<(u32, u32)>, String> {
+    if !geteuid().is_root() {
+        return Ok(None);
+    }
+    let Some(user) = User::from_name(NAME).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let Some(group) = Group::from_name(NAME).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if user.uid.is_root() || group.gid.as_raw() == 0 || user.gid != group.gid {
+        return Err("micro-otter requires a dedicated non-root user and group".into());
+    }
+    Ok(Some((user.uid.as_raw(), group.gid.as_raw())))
+}
+
+fn apply_password_permissions_with_account(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    if !is_real_file(path) {
+        return Ok(());
+    }
+    if path.starts_with(Path::new(DATA_DIR)) {
+        service_owned(path, uid, gid, 0o600)?;
+    } else if path.parent() == Some(Path::new("/etc/micro-otter")) {
+        group_readable(path, gid, 0o640)?;
+    }
+    Ok(())
+}
+
+fn apply_data_dir_permissions(data_dir: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    if is_real_dir(data_dir) {
+        service_owned(data_dir, uid, gid, 0o700)?;
+    }
+    for (rel, mode) in [("agent-id", 0o600), ("password", 0o600)] {
+        let file = data_dir.join(rel);
+        if is_real_file(&file) {
+            service_owned(&file, uid, gid, mode)?;
+        }
+    }
+    let tls_dir = data_dir.join("tls");
+    if is_real_dir(&tls_dir) {
+        service_owned(&tls_dir, uid, gid, 0o700)?;
+        for (rel, mode) in [("server.crt.pem", 0o644), ("server.key.pem", 0o600)] {
+            let file = tls_dir.join(rel);
+            if is_real_file(&file) {
+                service_owned(&file, uid, gid, mode)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn install(paths: &ResolvedPaths, password: SetupPassword) -> Result<(), String> {
     require_root()?;
     let unit = unit_for(paths)?;
@@ -226,8 +319,22 @@ fn trusted_path(path: &Path, directory: bool, may_be_missing: bool) -> Result<()
     Ok(())
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn group_readable(path: &Path, gid: u32, mode: u32) -> Result<(), String> {
     chown(path, Some(0), Some(gid))
+        .and_then(|_| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+        .map_err(|e| format!("failed to set permissions on {}: {e}", path.display()))
+}
+
+fn service_owned(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), String> {
+    chown(path, Some(uid), Some(gid))
         .and_then(|_| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
         .map_err(|e| format!("failed to set permissions on {}: {e}", path.display()))
 }
@@ -296,5 +403,74 @@ mod tests {
         assert!(!unit.contains("StateDirectory="));
         let default_unit = unit_for(&super::super::service_paths(None, None).unwrap()).unwrap();
         assert!(default_unit.contains("StateDirectory=micro-otter"));
+    }
+
+    #[test]
+    fn linux_packaging_declares_service_permissions_for_config_password_and_state() {
+        let nfpm = include_str!("../packaging/linux/nfpm.yaml");
+        let tmpfiles = include_str!("../packaging/linux/micro-otter.tmpfiles");
+        let preinstall = include_str!("../packaging/linux/preinstall.sh");
+
+        assert!(nfpm.contains("preinstall: ./preinstall.sh"));
+        assert!(nfpm.contains("dst: /etc/micro-otter/config.json"));
+        assert!(nfpm.contains("dst: /var/lib/micro-otter"));
+        assert!(nfpm.contains("group: micro-otter"));
+        assert!(nfpm.contains("owner: micro-otter"));
+
+        assert!(tmpfiles.contains("d /etc/micro-otter 0750 root micro-otter -"));
+        assert!(tmpfiles.contains("z /etc/micro-otter/config.json 0640 root micro-otter -"));
+        assert!(
+            tmpfiles.contains("z /etc/micro-otter/config.json.password 0640 root micro-otter -")
+        );
+        assert!(tmpfiles.contains("z /etc/micro-otter/password.txt 0640 root micro-otter -"));
+        assert!(tmpfiles.contains("z /etc/micro-otter/password 0640 root micro-otter -"));
+        assert!(tmpfiles.contains("d /var/lib/micro-otter 0700 micro-otter micro-otter -"));
+        assert!(tmpfiles.contains("Z /var/lib/micro-otter - micro-otter micro-otter -"));
+
+        assert!(preinstall.contains("systemd-sysusers"));
+        assert!(preinstall.contains("micro-otter"));
+    }
+
+    #[test]
+    fn apply_data_dir_permissions_enforces_modes_and_ignores_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("state");
+        let tls_dir = data_dir.join("tls");
+        fs::create_dir_all(&tls_dir).unwrap();
+        fs::write(data_dir.join("agent-id"), "uuid\n").unwrap();
+        fs::write(data_dir.join("password"), "secret\n").unwrap();
+        fs::write(tls_dir.join("server.crt.pem"), "cert\n").unwrap();
+        fs::write(tls_dir.join("server.key.pem"), "key\n").unwrap();
+
+        // Start with overly permissive modes to verify tightening.
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(data_dir.join("password"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(
+            tls_dir.join("server.key.pem"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let meta = fs::metadata(&data_dir).unwrap();
+        apply_data_dir_permissions(&data_dir, meta.uid(), meta.gid()).unwrap();
+
+        assert_eq!(fs::metadata(&data_dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(data_dir.join("agent-id")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(data_dir.join("password")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::metadata(&tls_dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(tls_dir.join("server.crt.pem")).unwrap().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(tls_dir.join("server.key.pem")).unwrap().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -143,6 +143,29 @@ When `--config` is not explicitly provided, Micro-Otter resolves paths in **user
 
 When `--data-dir` is omitted, the data directory is paired with the resolved config scope (user config -> user data dir, global config -> global data dir, with automatic fallback to user data dir if a non-root process cannot write to the global data directory). Pass `--config <path>` and/or `--data-dir <path>` to override either location explicitly (`init --global` cannot be combined with `--config`).
 
+### Updating Configuration via CLI
+
+Use `micro-otter config` to inspect or update common settings without manually editing JSON (all changes are schema-validated before saving atomically, and global Linux service permissions are preserved):
+
+```bash
+# Inspect current settings
+sudo micro-otter config --global show
+
+# Switch to password mode (interactive hidden prompt or --password-stdin / --generate-password)
+sudo micro-otter config --global set --auth-mode password --username otter --prompt-password
+
+# Restrict allowed hosts/CIDRs (bare IPs are normalized to /32 or /128)
+sudo micro-otter config --global set --allowed-host 10.10.0.25 --allowed-network 192.168.10.0/24
+
+# Configure mutual PQ-TLS or custom ML-DSA-65 server certificates
+sudo micro-otter config --global set --auth-mode mtls_pq --client-ca-file /etc/micro-otter/certs/client-ca.pem
+sudo micro-otter config --global set --certificate-file /etc/micro-otter/certs/server.pem --private-key-file /etc/micro-otter/certs/server.key
+
+# Enable optional collectors (e.g., security) and validate
+sudo micro-otter config --global set --enable-collector security
+sudo micro-otter config --global validate
+```
+
 ### Install as a service
 
 On Linux with systemd, run from the release directory:

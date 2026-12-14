@@ -28,6 +28,7 @@ use micro_otter::config::{
 use micro_otter::inventory::{INVENTORY_SCHEMA_NAME, INVENTORY_SCHEMA_VERSION};
 use micro_otter::server::certificates::EXPIRY_WARNING_DAYS;
 
+mod config_cmd;
 #[cfg(target_os = "linux")]
 mod service_linux;
 #[cfg(windows)]
@@ -106,6 +107,8 @@ enum Commands {
     },
     /// Diagnose configuration, security mode, TLS certificate, permissions, and collectors.
     Doctor,
+    /// Inspect or update common configuration settings (auth, passwords, TLS, allowed networks, collectors).
+    Config(config_cmd::ConfigArgs),
     /// Validate configuration against both runtime rules and configuration-v1.schema.json.
     ValidateConfig,
     /// Generate a >=256-bit high-entropy CSPRNG password.
@@ -267,6 +270,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let paths = resolve_paths(cli.config, cli.data_dir);
             cmd_doctor(&paths.config_path, &paths.data_dir)
         }
+        Commands::Config(args) => config_cmd::run_config(args, cli.config, cli.data_dir).await,
         Commands::ValidateConfig => {
             let paths = resolve_paths(cli.config, cli.data_dir);
             cmd_validate_config(&paths.config_path)
@@ -475,6 +479,8 @@ fn cmd_init(paths: &ResolvedPaths, global: bool, password: SetupPassword) -> Res
     }
     let result = init_installation_with_options(&paths, &options)
         .map_err(|e| format_global_permission_hint(&e, global))?;
+    #[cfg(target_os = "linux")]
+    service_linux::apply_global_permissions(&paths, result.password_file.as_deref())?;
 
     println!("OTserver Micro-Otter initialized:");
     println!(
@@ -591,6 +597,8 @@ fn cmd_generate_password(output: Option<&Path>) -> Result<(), String> {
     let password = generate_high_entropy_password();
     if let Some(path) = output {
         write_password_file(path, &password).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        service_linux::apply_global_password_permissions(path)?;
         println!(
             "Generated 256-bit password and wrote it to {} (restricted permissions).",
             path.display()
@@ -641,6 +649,8 @@ fn cmd_certificate(
         CertificateAction::Regenerate => {
             let mat =
                 regenerate_managed_certificate(&config, data_dir).map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            service_linux::apply_global_data_dir_permissions(data_dir)?;
             println!(
                 "Regenerated self-signed ML-DSA-65 certificate at {}",
                 mat.info.certificate_path.display()

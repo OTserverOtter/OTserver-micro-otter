@@ -16,6 +16,7 @@ license: "AGPL-3.0-only"
 depends:
   - systemd
 scripts:
+  preinstall: ./preinstall.sh
   postinstall: ./postinstall.sh
   preremove: ./preremove.sh
   postremove: ./postremove.sh
@@ -37,7 +38,7 @@ contents:
     file_info:
       mode: 0640
       owner: root
-      group: root
+      group: micro-otter
 
   - src: ./micro-otter.service
     dst: /usr/lib/systemd/system/micro-otter.service
@@ -79,4 +80,11 @@ contents:
     file_info:
       mode: 0750
       owner: root
-      group: root
+      group: micro-otter
+
+  - dst: /var/lib/micro-otter
+    type: dir
+    file_info:
+      mode: 0700
+      owner: micro-otter
+      group: micro-otter

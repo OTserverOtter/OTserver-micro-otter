@@ -1,6 +1,6 @@
 [package]
 name = "micro-otter"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 description = "OTserver Micro-Otter: standalone read-only endpoint inventory agent"
 license = "AGPL-3.0-only"

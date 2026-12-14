@@ -618,3 +618,237 @@ fn cli_init_supports_all_auth_modes() {
         );
     }
 }
+
+#[test]
+fn cli_config_show_set_and_fail_closed_validation() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let data_dir = dir.path().join("data");
+
+    // Initialize baseline config in none mode
+    let init_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "init",
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    // 1. config show & config show --json
+    let show_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "show",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show_out.status.success(),
+        "config show failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let show_stdout = String::from_utf8_lossy(&show_out.stdout);
+    assert!(show_stdout.contains("Authentication:"));
+    assert!(show_stdout.contains("allowed_networks:"));
+
+    let show_json_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "config",
+            "show",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&show_json_out.stdout).unwrap();
+    assert_eq!(parsed["authentication"]["mode"], "none");
+
+    // 2. config set: password via stdin, custom username, allowed hosts/networks, port, collectors
+    let mut child = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "set",
+            "--username",
+            "ot-scanner",
+            "--password-stdin",
+            "--allowed-host",
+            "10.10.0.5",
+            "--allowed-network",
+            "192.168.10.0/24",
+            "--allowed-host",
+            "fd00::1",
+            "--port",
+            "8443",
+            "--enable-collector",
+            "security",
+            "--disable-collector",
+            "software",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"super-secret-pass\n")
+        .unwrap();
+    let set_out = child.wait_with_output().unwrap();
+    assert!(
+        set_out.status.success(),
+        "config set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg["authentication"]["mode"], "password");
+    assert_eq!(cfg["authentication"]["username"], "ot-scanner");
+    let pw_file = Path::new(cfg["authentication"]["password_file"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(pw_file).unwrap().trim(),
+        "super-secret-pass"
+    );
+    assert_eq!(
+        cfg["server"]["allowed_networks"],
+        serde_json::json!(["10.10.0.5/32", "192.168.10.0/24", "fd00::1/128"])
+    );
+    assert_eq!(cfg["server"]["port"], 8443);
+    assert_eq!(cfg["collection"]["security"]["enabled"], true);
+    assert_eq!(cfg["collection"]["software"]["enabled"], false);
+
+    // 3. add / remove allowed hosts incrementally
+    let add_rm_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "set",
+            "--add-allowed-host",
+            "10.20.0.1",
+            "--remove-allowed-host",
+            "10.10.0.5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_rm_out.status.success(),
+        "add/remove allowed host failed: {}",
+        String::from_utf8_lossy(&add_rm_out.stderr)
+    );
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["server"]["allowed_networks"],
+        serde_json::json!(["192.168.10.0/24", "fd00::1/128", "10.20.0.1/32"])
+    );
+
+    // 4. custom TLS cert/key + mtls_pq, then revert to managed cert & none mode
+    let cert_path = dir.path().join("server.pem");
+    let key_path = dir.path().join("server.key");
+    let ca_path = dir.path().join("client-ca.pem");
+    let tls_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "set",
+            "--auth-mode",
+            "mtls_pq",
+            "--client-ca-file",
+            ca_path.to_str().unwrap(),
+            "--certificate-file",
+            cert_path.to_str().unwrap(),
+            "--private-key-file",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tls_out.status.success(),
+        "config set mtls_pq/certs failed: {}",
+        String::from_utf8_lossy(&tls_out.stderr)
+    );
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg["authentication"]["mode"], "mtls_pq");
+    assert!(cfg["authentication"]["password_file"].is_null());
+    assert_eq!(cfg["tls"]["client_ca_file"], ca_path.to_str().unwrap());
+    assert_eq!(cfg["tls"]["certificate_file"], cert_path.to_str().unwrap());
+    assert_eq!(cfg["tls"]["private_key_file"], key_path.to_str().unwrap());
+
+    let revert_out = micro_otter_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "set",
+            "--managed-certificate",
+            "--auth-mode",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    assert!(revert_out.status.success());
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(cfg["tls"]["certificate_file"].is_null());
+    assert!(cfg["tls"]["private_key_file"].is_null());
+    assert!(cfg["tls"]["client_ca_file"].is_null());
+    assert_eq!(cfg["authentication"]["mode"], "none");
+
+    // 5. config validate passes
+    let val_out = micro_otter_bin()
+        .args(["--config", cfg_path.to_str().unwrap(), "config", "validate"])
+        .output()
+        .unwrap();
+    assert!(val_out.status.success());
+
+    // 6. Fail-closed: invalid updates must fail and leave on-disk config unchanged
+    let before = fs::read_to_string(&cfg_path).unwrap();
+    for bad_args in [
+        vec!["config", "set"],
+        vec!["config", "set", "--certificate-file", "/tmp/only-cert.pem"],
+        vec!["config", "set", "--allowed-host", "not-an-ip"],
+        vec!["config", "set", "--port", "0"],
+        vec!["config", "set", "--auth-mode", "mtls_pq"],
+    ] {
+        let out = micro_otter_bin()
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+            ])
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+}

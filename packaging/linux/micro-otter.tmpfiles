@@ -1,3 +1,8 @@
 # systemd-tmpfiles configuration for OTserver Micro-Otter
 d /etc/micro-otter 0750 root micro-otter -
 z /etc/micro-otter/config.json 0640 root micro-otter -
+z /etc/micro-otter/config.json.password 0640 root micro-otter -
+z /etc/micro-otter/password.txt 0640 root micro-otter -
+z /etc/micro-otter/password 0640 root micro-otter -
+d /var/lib/micro-otter 0700 micro-otter micro-otter -
+Z /var/lib/micro-otter - micro-otter micro-otter -
